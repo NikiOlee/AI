@@ -43,7 +43,7 @@ export default function App() {
   const [corpus, setCorpus] = useState<string>(DATASET_PRESETS[0].corpus);
   const [arch, setArch] = useState<ModelArchitecture>('conv1d');
   const [targetEpochs, setTargetEpochs] = useState<number>(60);
-  const [learningRate, setLearningRate] = useState<number>(0.0025);
+  const [learningRate, setLearningRate] = useState<number>(0.002);
   const [bpeMergesLimit, setBpeMergesLimit] = useState<number>(140);
   const [temperature, setTemperature] = useState<number>(0.35);
 
@@ -162,8 +162,9 @@ export default function App() {
     const tokenizer = tokenizerRef.current;
     if (!model || !tokenizer) return;
 
+    const optimizer = tf.train.adam(learningRate, 0.9, 0.999, 1e-4);
     model.compile({
-      optimizer: tf.train.adam(learningRate),
+      optimizer,
       loss: 'categoricalCrossentropy',
       metrics: ['accuracy'],
     });
@@ -181,7 +182,7 @@ export default function App() {
     try {
       await model.fit(xs, ys, {
         epochs: epochsToRun,
-        batchSize: 32,
+        batchSize: 64,
         shuffle: true,
         callbacks: {
           onEpochEnd: async (epochIdx, logs) => {
@@ -193,6 +194,11 @@ export default function App() {
                 : typeof logs?.accuracy === 'number'
                 ? logs.accuracy
                 : 0;
+
+            // Cosine LR decay keeps late-epoch updates smooth and prevents overshoot
+            const progress = Math.min(1, (epochIdx + 1) / Math.max(1, epochsToRun));
+            const decayedLr = learningRate * (0.08 + 0.92 * 0.5 * (1 + Math.cos(Math.PI * progress)));
+            (optimizer as unknown as { learningRate: number }).learningRate = decayedLr;
 
             lastLoss = lossVal;
             if (Number.isFinite(lossVal) && lossVal < bestLoss) {
@@ -214,12 +220,9 @@ export default function App() {
         },
       });
 
-      // If high LR caused late-epoch divergence, restore best checkpoint weights cleanly
-      if (bestWeights.length > 0 && (!Number.isFinite(lastLoss) || lastLoss > bestLoss * 1.45)) {
+      // Restore best checkpoint weights if late epochs ever ticked upward
+      if (bestWeights.length > 0 && (!Number.isFinite(lastLoss) || lastLoss > bestLoss * 1.15)) {
         model.setWeights(bestWeights);
-        setFeedbackNotice(
-          `Автозащита: на поздних эпохах шаг был слишком резким, поэтому восстановлены лучшие веса (Loss ${bestLoss.toFixed(3)}).`
-        );
       }
     } catch (err) {
       setTrainError(
@@ -657,7 +660,7 @@ export default function App() {
                     id="lr-slider"
                     type="range"
                     min={0.0005}
-                    max={0.006}
+                    max={0.004}
                     step={0.0005}
                     value={learningRate}
                     disabled={isTraining}

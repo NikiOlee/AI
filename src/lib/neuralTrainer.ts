@@ -166,24 +166,13 @@ export function createLanguageModel(
   seqLen: number = SEQ_LEN
 ): tf.Sequential {
   const model = tf.sequential();
-  const l2Reg = tf.regularizers.l2({ l2: 1e-4 });
 
   if (arch === 'conv1d') {
     model.add(
       tf.layers.embedding({
         inputDim: vocabSize,
-        outputDim: 36,
+        outputDim: 28,
         inputLength: seqLen,
-      })
-    );
-    model.add(
-      tf.layers.conv1d({
-        filters: 64,
-        kernelSize: 3,
-        strides: 1,
-        padding: 'same',
-        activation: 'relu',
-        kernelRegularizer: l2Reg,
       })
     );
     model.add(
@@ -191,19 +180,24 @@ export function createLanguageModel(
         filters: 48,
         kernelSize: 3,
         strides: 1,
+        padding: 'same',
+        activation: 'tanh',
+      })
+    );
+    model.add(
+      tf.layers.conv1d({
+        filters: 32,
+        kernelSize: 3,
+        strides: 1,
         padding: 'valid',
-        activation: 'relu',
-        kernelRegularizer: l2Reg,
+        activation: 'tanh',
       })
     );
     model.add(tf.layers.flatten());
-    model.add(tf.layers.layerNormalization());
-    model.add(tf.layers.dropout({ rate: 0.1 }));
     model.add(
       tf.layers.dense({
-        units: 144,
-        activation: 'relu',
-        kernelRegularizer: l2Reg,
+        units: 112,
+        activation: 'tanh',
       })
     );
     model.add(tf.layers.dense({ units: vocabSize, activation: 'softmax' }));
@@ -211,23 +205,21 @@ export function createLanguageModel(
     model.add(
       tf.layers.embedding({
         inputDim: vocabSize,
-        outputDim: 36,
+        outputDim: 28,
         inputLength: seqLen,
       })
     );
     model.add(
       tf.layers.gru({
-        units: 112,
+        units: 96,
         returnSequences: false,
-        kernelRegularizer: l2Reg,
       })
     );
-    model.add(tf.layers.layerNormalization());
     model.add(tf.layers.dense({ units: vocabSize, activation: 'softmax' }));
   }
 
   model.compile({
-    optimizer: tf.train.adam(learningRate),
+    optimizer: tf.train.adam(learningRate, 0.9, 0.999, 1e-4),
     loss: 'categoricalCrossentropy',
     metrics: ['accuracy'],
   });
@@ -429,6 +421,11 @@ export async function applyFeedbackReinforcement(
 
   const xs = tf.tensor2d(rowsX, [rowsX.length, seqLen], 'int32');
   const ys = tf.tensor2d(rowsY, [rowsY.length, vocabSize], 'float32');
+
+  const opt = (model as unknown as { optimizer?: { learningRate?: number } }).optimizer;
+  if (opt && typeof opt.learningRate === 'number') {
+    opt.learningRate = 0.002;
+  }
 
   let lossAfter = 0;
   try {
