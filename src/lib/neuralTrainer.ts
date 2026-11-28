@@ -171,14 +171,14 @@ export function createLanguageModel(
     model.add(
       tf.layers.embedding({
         inputDim: vocabSize,
-        outputDim: 16,
+        outputDim: 24,
         inputLength: seqLen,
       })
     );
     model.add(tf.layers.flatten());
     model.add(
       tf.layers.dense({
-        units: 96,
+        units: 128,
         activation: 'tanh',
       })
     );

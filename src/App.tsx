@@ -44,8 +44,8 @@ export default function App() {
   const [arch, setArch] = useState<ModelArchitecture>('mlp');
   const [targetEpochs, setTargetEpochs] = useState<number>(60);
   const [learningRate, setLearningRate] = useState<number>(0.003);
-  const [bpeMergesLimit, setBpeMergesLimit] = useState<number>(140);
-  const [temperature, setTemperature] = useState<number>(0.35);
+  const [bpeMergesLimit, setBpeMergesLimit] = useState<number>(220);
+  const [temperature, setTemperature] = useState<number>(0.4);
 
   const [isTraining, setIsTraining] = useState<boolean>(false);
   const [history, setHistory] = useState<TrainingMetrics[]>([]);
@@ -71,7 +71,7 @@ export default function App() {
   const tokenizerRef = useRef<BpeTokenizer | null>(null);
   const modelCorpusRef = useRef<string>('');
   const modelArchRef = useRef<ModelArchitecture>('mlp');
-  const modelMergesRef = useRef<number>(140);
+  const modelMergesRef = useRef<number>(220);
   const stopTrainingRef = useRef<boolean>(false);
   const stopGeneratingRef = useRef<boolean>(false);
 
@@ -277,7 +277,7 @@ export default function App() {
 
     const promptBase = buildInferencePrompt(qText);
     let accumulated = '';
-    const maxTokens = 48;
+    const maxTokens = 64;
 
     try {
       for (let i = 0; i < maxTokens; i++) {
@@ -667,9 +667,9 @@ export default function App() {
                   <input
                     id="bpe-slider"
                     type="range"
-                    min={40}
-                    max={250}
-                    step={10}
+                    min={60}
+                    max={360}
+                    step={20}
                     value={bpeMergesLimit}
                     disabled={isTraining}
                     onChange={(e) => {
