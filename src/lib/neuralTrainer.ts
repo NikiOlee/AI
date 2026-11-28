@@ -30,7 +30,7 @@ export interface StepPrediction {
   contextIds: number[];
 }
 
-export const SEQ_LEN = 16;
+export const SEQ_LEN = 24;
 
 export function encodeContextWindow(
   text: string,
@@ -87,7 +87,7 @@ export function prepareTrainingTensors(
   const xs = tf.tensor2d(Array.from(xFlat), [numSamples, seqLen], 'int32');
   const ys = tf.tidy(() => {
     const idxTensor = tf.tensor1d(Array.from(yIndices), 'int32');
-    return tf.oneHot(idxTensor, tokenizer.vocab.length) as tf.Tensor2D;
+    return tf.oneHot(idxTensor, tokenizer.modelVocab.length) as tf.Tensor2D;
   });
 
   return { xs, ys, tokenCount: ids.length };
@@ -151,8 +151,7 @@ function isDisallowedReplyToken(token: string, allowEndOfTurn: boolean): boolean
   if (token === PAD_TOKEN || token === UNK_TOKEN) return true;
   if (!allowEndOfTurn && token === '\n') return true;
   const lower = token.toLowerCase();
-  // Never emit speaker labels inside the bot's own answer
-  if (lower.includes('пользовател') || lower.includes('нейросет')) {
+  if (lower.includes('пользовател') || lower.includes('нейросеть:')) {
     return true;
   }
   return false;
@@ -175,7 +174,7 @@ export async function predictNextToken(
   inputTensor.dispose();
   predictionTensor.dispose();
 
-  const vocabSize = tokenizer.vocab.length;
+  const vocabSize = tokenizer.modelVocab.length;
   const temp = Math.max(0.05, temperature);
 
   const scaled = new Float64Array(vocabSize);
@@ -261,7 +260,7 @@ function extractTopCandidates(
   const list: TokenCandidate[] = [];
   const safeSum = sum > 0 ? sum : 1;
 
-  for (let i = 2; i < tokenizer.vocab.length; i++) {
+  for (let i = 2; i < tokenizer.modelVocab.length; i++) {
     if (scaled[i] <= 0) continue;
     const tok = tokenizer.idToToken[i];
     list.push({
@@ -282,10 +281,11 @@ export function buildInferencePrompt(question: string): string {
 }
 
 export function sanitizeGeneratedReply(reply: string): string {
-  // Strip any partial or full speaker cue if subwords ever formed one
-  return reply.replace(/(?:\r?\n)?\s*(?:Пользователь|Нейросеть)\s*:?[\s\S]*$/i, '').trimEnd();
+  return reply
+    .replace(/(?:\r?\n)?\s*(?:Пользователь(?:\s*:)?|Нейросеть\s*:)[\s\S]*$/i, '')
+    .trimEnd();
 }
 
 export function hasSpeakerLeakPrefix(reply: string): boolean {
-  return /(?:^|\s|\n)(?:пользователь|нейросеть)\s*:?/i.test(reply);
+  return /(?:^|\s|\n)(?:пользователь\s*:?|нейросеть\s*:)/i.test(reply);
 }

@@ -9,12 +9,14 @@ export interface BpeMergeRule {
 }
 
 export interface BpeTokenizer {
+  /** Full vocabulary of base chars + Russian/corpus BPE tokens (for subword segmentation) */
   vocab: string[];
+  /** Active vocabulary actually used by TensorFlow embedding & softmax */
+  modelVocab: string[];
   tokenToId: Record<string, number>;
   idToToken: Record<number, string>;
   merges: BpeMergeRule[];
   mergeRanks: Map<string, number>;
-  baseVocabSize: number;
 }
 
 const BASE_CHARS =
@@ -25,46 +27,85 @@ const BASE_CHARS =
   ' .,!?;:-—«»"\'()/+*=%@#\n';
 
 /**
- * Splits text into pre-token chunks:
- * - Newlines are always isolated so BPE never merges across dialogue turns.
- * - Words keep an optional leading space (GPT-style) so decoding is exact.
- * - Punctuation sequences are kept as separate chunks.
+ * Balanced Russian morphological seed corpus so BPE naturally learns real
+ * roots, prefixes, and inflectional endings (сдела|л, сдела|ла, дела|ешь, дела|ет, ...)
+ * even when the user's dialogue dataset is small.
+ */
+const RUSSIAN_BPE_SEED = `
+делал делала делало делали делаешь делает делаем делают делать
+сделал сделала сделало сделали сделаешь сделает сделаем сделают сделать
+сказал сказала сказали скажешь скажет скажем скажут сказать
+понял поняла поняли поймешь поймет поймем поймут понять
+думал думала думали думаешь думает думаем думают думать
+знал знала знали знаешь знает знаем знают знать
+писал писала писали пишешь пишет пишем пишут писать
+читал читала читали читаешь читает читаем читают читать
+работал работала работали работаешь работает работаем работают работать
+учил учила учили учишь учит учим учат учить учиться
+угадал угадала угадали угадаешь угадает угадаем угадают угадывать
+играл играла играли играешь играет играем играют играть
+могу можешь может можем могут могла могли
+хочу хочешь хочет хотим хотят хотел хотела хотели
+буду будешь будет будем будут был была было были
+люблю любишь любит любим любят любил любила любить
+живу живешь живет живем живут жил жила жить
+вижу видишь видит видим видят видел видела видеть
+привет приветы здорова здравствуй здравствуйте пока бывай
+хорошо отличная отличное отлично прекрасно стабильно нормально плохо
+спасибо пожалуйста конечно естественно наверное возможно
+почему зачем когда откуда куда сколько какой какая какое какие
+меня тебя него нее нас вас мне тебе ему ей нам вам мной тобой
+пользователь пользователя пользователю пользователей
+нейросеть нейросети нейросетью нейросетей нейроны нейронов нейрон
+программа программы программу программист программиста
+модель модели моделью моделей тензор тензора тензоры
+токен токена токены токенов эпоха эпохи эпоху эпох
+вопрос вопросы вопроса ответ ответы ответа
+ошибка ошибки ошибку точность температура
+видеокарта видеокарты видеокарту термопаста термопастой
+компьютер браузер браузере сервер пицца пиццу кофе
+`;
+
+/**
+ * Splits text into clean word, whitespace, newline, and punctuation chunks.
+ * Keeping spaces as separate tokens lets stems/endings share exact tokens
+ * regardless of sentence position (e.g. "сдела|ла" == " сдела|ла").
  */
 export function preTokenize(text: string): string[] {
   const normalized = text.replace(/\r\n/g, '\n');
-  const matches = normalized.match(/\n| ?[^\s.,!?;:()"«»—\-]+|[.,!?;:()"«»—\-]+|[ \t]+/g);
+  const matches = normalized.match(/\n|[^\s.,!?;:()"«»—\-]+|[.,!?;:()"«»—\-]+|[ \t]+/g);
   return matches ?? [];
 }
 
 export function formatTokenDisplay(token: string): string {
-  if (token === '\n') return '↵ конец строки';
+  if (token === '\n') return '↵';
   if (token === PAD_TOKEN) return '<PAD>';
   if (token === UNK_TOKEN) return '<UNK>';
   if (token === ' ') return '␣';
-  return token.replace(/^ /, '␣');
+  return token;
 }
 
-export function trainBpeTokenizer(corpus: string, maxMerges: number = 140): BpeTokenizer {
-  const chunks = preTokenize(corpus);
+function runBpeMerges(text: string, maxMerges: number): {
+  allVocab: string[];
+  merges: BpeMergeRule[];
+  mergeRanks: Map<string, number>;
+} {
+  const chunks = preTokenize(text);
 
-  // Build base character set (pre-seeded Russian/ASCII + every char present in corpus)
   const baseSet = new Set<string>(BASE_CHARS.split(''));
-  for (const ch of corpus.replace(/\r\n/g, '\n')) {
+  for (const ch of text.replace(/\r\n/g, '\n')) {
     baseSet.add(ch);
   }
 
-  const vocab: string[] = [PAD_TOKEN, UNK_TOKEN, ...Array.from(baseSet)];
-  const baseVocabSize = vocab.length;
+  const allVocab: string[] = [PAD_TOKEN, UNK_TOKEN, ...Array.from(baseSet)];
 
-  // Count unique pre-token chunks (skipping standalone '\n')
-  const wordFreqs = new Map<string[], number>();
   const chunkCounter = new Map<string, number>();
-
   for (const chunk of chunks) {
-    if (chunk === '\n') continue;
+    if (chunk === '\n' || /^[ \t]+$/.test(chunk)) continue;
     chunkCounter.set(chunk, (chunkCounter.get(chunk) ?? 0) + 1);
   }
 
+  const wordFreqs = new Map<string[], number>();
   for (const [chunk, count] of chunkCounter.entries()) {
     const symbols = chunk.split('');
     if (symbols.length > 1) {
@@ -75,7 +116,6 @@ export function trainBpeTokenizer(corpus: string, maxMerges: number = 140): BpeT
   const merges: BpeMergeRule[] = [];
   const mergeRanks = new Map<string, number>();
 
-  // Iteratively merge the most frequent adjacent symbol pair
   for (let step = 0; step < maxMerges; step++) {
     const pairCounts = new Map<string, number>();
 
@@ -95,7 +135,6 @@ export function trainBpeTokenizer(corpus: string, maxMerges: number = 140): BpeT
       }
     }
 
-    // Stop if no pair appears at least twice
     if (!bestKey || bestCount < 2) {
       break;
     }
@@ -105,11 +144,10 @@ export function trainBpeTokenizer(corpus: string, maxMerges: number = 140): BpeT
 
     merges.push({ left, right, merged, rank: step });
     mergeRanks.set(bestKey, step);
-    if (!vocab.includes(merged)) {
-      vocab.push(merged);
+    if (!allVocab.includes(merged)) {
+      allVocab.push(merged);
     }
 
-    // Apply merge across all tracked chunks
     const nextWordFreqs = new Map<string[], number>();
     for (const [symbols, freq] of wordFreqs.entries()) {
       const updated: string[] = [];
@@ -132,25 +170,11 @@ export function trainBpeTokenizer(corpus: string, maxMerges: number = 140): BpeT
     }
   }
 
-  const tokenToId: Record<string, number> = {};
-  const idToToken: Record<number, string> = {};
-  vocab.forEach((tok, idx) => {
-    tokenToId[tok] = idx;
-    idToToken[idx] = tok;
-  });
-
-  return {
-    vocab,
-    tokenToId,
-    idToToken,
-    merges,
-    mergeRanks,
-    baseVocabSize,
-  };
+  return { allVocab, merges, mergeRanks };
 }
 
-function encodeChunkWithBpe(chunk: string, tokenizer: BpeTokenizer): string[] {
-  if (chunk === '\n') return ['\n'];
+function applyBpeToChunk(chunk: string, mergeRanks: Map<string, number>): string[] {
+  if (chunk === '\n' || /^[ \t]+$/.test(chunk)) return [chunk];
   if (chunk.length <= 1) return [chunk];
 
   let symbols = chunk.split('');
@@ -161,7 +185,7 @@ function encodeChunkWithBpe(chunk: string, tokenizer: BpeTokenizer): string[] {
 
     for (let i = 0; i < symbols.length - 1; i++) {
       const key = `${symbols[i]}\u0000${symbols[i + 1]}`;
-      const rank = tokenizer.mergeRanks.get(key);
+      const rank = mergeRanks.get(key);
       if (rank !== undefined && rank < bestRank) {
         bestRank = rank;
         bestIdx = i;
@@ -186,24 +210,98 @@ function encodeChunkWithBpe(chunk: string, tokenizer: BpeTokenizer): string[] {
   return symbols;
 }
 
+export function trainBpeTokenizer(corpus: string, userMergesLimit: number = 140): BpeTokenizer {
+  // Combine Russian morphological seed + weighted user corpus so both
+  // general Russian subwords (сдела|ла, дела|ешь) and corpus-specific words merge cleanly
+  const combinedSeed = `${RUSSIAN_BPE_SEED}\n${corpus}\n${corpus}`;
+  const totalMerges = 240 + userMergesLimit;
+
+  const { allVocab, merges, mergeRanks } = runBpeMerges(combinedSeed, totalMerges);
+
+  // Build compact active TensorFlow vocabulary:
+  // all base chars + only the BPE tokens that actually appear in the user's corpus
+  const modelVocabSet = new Set<string>([PAD_TOKEN, UNK_TOKEN, ...BASE_CHARS.split('')]);
+  for (const ch of corpus.replace(/\r\n/g, '\n')) {
+    modelVocabSet.add(ch);
+  }
+
+  for (const chunk of preTokenize(corpus)) {
+    const pieces = applyBpeToChunk(chunk, mergeRanks);
+    for (const p of pieces) {
+      modelVocabSet.add(p);
+    }
+  }
+
+  const modelVocab = Array.from(modelVocabSet);
+  const tokenToId: Record<string, number> = {};
+  const idToToken: Record<number, string> = {};
+
+  modelVocab.forEach((tok, idx) => {
+    tokenToId[tok] = idx;
+    idToToken[idx] = tok;
+  });
+
+  return {
+    vocab: allVocab,
+    modelVocab,
+    tokenToId,
+    idToToken,
+    merges,
+    mergeRanks,
+  };
+}
+
+/**
+ * Splits any text into subword BPE tokens, then maps each token into
+ * TensorFlow's active vocabulary (greedily decomposing unseen BPE tokens
+ * into known sub-pieces or base characters so nothing is lost as <UNK>).
+ */
 export function encodeText(
   text: string,
   tokenizer: BpeTokenizer
-): { ids: number[]; tokens: string[] } {
+): { ids: number[]; tokens: string[]; bpeDisplayTokens: string[] } {
   const chunks = preTokenize(text);
+  const bpeDisplayTokens: string[] = [];
   const tokens: string[] = [];
   const ids: number[] = [];
 
   for (const chunk of chunks) {
-    const pieces = encodeChunkWithBpe(chunk, tokenizer);
-    for (const piece of pieces) {
-      tokens.push(piece);
-      const id = tokenizer.tokenToId[piece];
-      ids.push(id !== undefined ? id : 1); // 1 is <UNK>
+    const bpePieces = applyBpeToChunk(chunk, tokenizer.mergeRanks);
+
+    for (const piece of bpePieces) {
+      bpeDisplayTokens.push(piece);
+
+      if (tokenizer.tokenToId[piece] !== undefined) {
+        tokens.push(piece);
+        ids.push(tokenizer.tokenToId[piece]);
+      } else {
+        // Greedy longest-prefix match inside modelVocab (fallback to base chars)
+        let pos = 0;
+        while (pos < piece.length) {
+          let matched = '';
+          for (let end = piece.length; end > pos; end--) {
+            const sub = piece.slice(pos, end);
+            if (tokenizer.tokenToId[sub] !== undefined) {
+              matched = sub;
+              break;
+            }
+          }
+          if (matched) {
+            tokens.push(matched);
+            ids.push(tokenizer.tokenToId[matched]);
+            pos += matched.length;
+          } else {
+            const ch = piece[pos];
+            tokens.push(ch);
+            ids.push(tokenizer.tokenToId[ch] ?? 1);
+            pos += 1;
+          }
+        }
+      }
     }
   }
 
-  return { ids, tokens };
+  return { ids, tokens, bpeDisplayTokens };
 }
 
 export function decodeIds(ids: number[], tokenizer: BpeTokenizer): string {

@@ -31,9 +31,11 @@ export function PromptFeedInspector({
   const prefix = `Пользователь: ${cleanQ}\nНейросеть: `;
   const fullStream = prefix + generatedAnswer;
 
-  const encoded = tokenizer ? encodeText(fullStream, tokenizer) : { ids: [], tokens: [] };
-  const totalTokens = encoded.tokens.length;
-  const windowStartIdx = Math.max(0, totalTokens - SEQ_LEN);
+  const encoded = tokenizer
+    ? encodeText(fullStream, tokenizer)
+    : { ids: [], tokens: [], bpeDisplayTokens: [] };
+  const totalModelTokens = encoded.tokens.length;
+  const visibleBpeTokens = encoded.bpeDisplayTokens;
 
   return (
     <div className="space-y-5">
@@ -44,7 +46,7 @@ export function PromptFeedInspector({
             Сырой промпт для нейросети
           </h3>
           <div className="flex items-center gap-2 text-xs text-slate-500 tabular-nums">
-            <span>Окно: {Math.min(totalTokens, SEQ_LEN)} / {SEQ_LEN} токенов</span>
+            <span>Окно: {Math.min(totalModelTokens, SEQ_LEN)} / {SEQ_LEN} токенов</span>
             <span aria-hidden="true">·</span>
             <span>Эпоха {epoch}</span>
           </div>
@@ -68,34 +70,48 @@ export function PromptFeedInspector({
       <div>
         <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
           <h3 className="text-sm font-semibold text-slate-900">
-            Как BPE-токенизатор разрезал промпт на токены
+            Разбивка промпта на BPE-токены (корни и окончания)
           </h3>
           <span className="text-xs text-slate-500 font-mono tabular-nums">
-            Всего токенов: {totalTokens}
+            Токенов в модели: {totalModelTokens}
           </span>
         </div>
 
         <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 flex flex-wrap gap-1.5 items-center">
-          {encoded.tokens.map((tok, idx) => {
-            const inWindow = idx >= windowStartIdx;
+          {visibleBpeTokens.map((tok, idx) => {
+            if (tok === ' ') {
+              return (
+                <span
+                  key={`sp-${idx}`}
+                  className="text-slate-300 font-mono text-xs select-none"
+                  title="Пробел"
+                >
+                  ·
+                </span>
+              );
+            }
             const tone = TOKEN_TONES[idx % TOKEN_TONES.length];
-            const id = encoded.ids[idx];
+            const idInModel = tokenizer?.tokenToId[tok];
             return (
               <span
-                key={`${idx}-${id}`}
-                title={`Токен #${id}: "${tok === '\n' ? '\\n' : tok}"`}
-                className={`inline-flex items-baseline gap-1 px-1.5 py-0.5 rounded border font-mono text-xs transition-opacity ${tone} ${
-                  inWindow ? 'opacity-100' : 'opacity-45'
-                }`}
+                key={`${idx}-${tok}`}
+                title={
+                  idInModel !== undefined
+                    ? `Токен в словаре модели #${idInModel}: "${tok === '\n' ? '\\n' : tok}"`
+                    : `BPE-токен "${tok}" (разбит по подчастям для входа модели)`
+                }
+                className={`inline-flex items-baseline gap-1 px-1.5 py-0.5 rounded border font-mono text-xs ${tone}`}
               >
                 <span>{formatTokenDisplay(tok)}</span>
-                <sub className="text-[10px] opacity-60 tabular-nums">{id}</sub>
+                {idInModel !== undefined && (
+                  <sub className="text-[10px] opacity-60 tabular-nums">{idInModel}</sub>
+                )}
               </span>
             );
           })}
         </div>
         <p className="mt-1.5 text-xs text-slate-500">
-          Светлый знак ␣ обозначает пробел перед словом, число внизу — ID токена в словаре BPE, который получает TensorFlow.
+          Слова автоматически режутся на морфемы и частые части (например, <span className="font-mono text-slate-700">сдела|ла</span>, <span className="font-mono text-slate-700">дела|ешь</span>, <span className="font-mono text-slate-700">дела|ет</span>), а точка · обозначает пробел.
         </p>
       </div>
 

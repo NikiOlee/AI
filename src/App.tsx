@@ -81,7 +81,7 @@ export default function App() {
     }
 
     const tokenizer = trainBpeTokenizer(sourceCorpus, mergesLimit);
-    const model = createLanguageModel(tokenizer.vocab.length, selectedArch, lr);
+    const model = createLanguageModel(tokenizer.modelVocab.length, selectedArch, lr);
 
     tokenizerRef.current = tokenizer;
     modelRef.current = model;
@@ -90,7 +90,7 @@ export default function App() {
     modelMergesRef.current = mergesLimit;
 
     setActiveTokenizer(tokenizer);
-    setVocabSize(tokenizer.vocab.length);
+    setVocabSize(tokenizer.modelVocab.length);
     setMergeCount(tokenizer.merges.length);
     setParamCount(model.countParams());
     setHistory([]);
