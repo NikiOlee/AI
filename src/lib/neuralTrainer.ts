@@ -166,12 +166,13 @@ export function createLanguageModel(
   seqLen: number = SEQ_LEN
 ): tf.Sequential {
   const model = tf.sequential();
+  const l2Reg = tf.regularizers.l2({ l2: 1e-4 });
 
   if (arch === 'conv1d') {
     model.add(
       tf.layers.embedding({
         inputDim: vocabSize,
-        outputDim: 40,
+        outputDim: 36,
         inputLength: seqLen,
       })
     );
@@ -182,6 +183,7 @@ export function createLanguageModel(
         strides: 1,
         padding: 'same',
         activation: 'relu',
+        kernelRegularizer: l2Reg,
       })
     );
     model.add(
@@ -191,17 +193,25 @@ export function createLanguageModel(
         strides: 1,
         padding: 'valid',
         activation: 'relu',
+        kernelRegularizer: l2Reg,
       })
     );
     model.add(tf.layers.flatten());
-    model.add(tf.layers.dropout({ rate: 0.12 }));
-    model.add(tf.layers.dense({ units: 160, activation: 'relu' }));
+    model.add(tf.layers.layerNormalization());
+    model.add(tf.layers.dropout({ rate: 0.1 }));
+    model.add(
+      tf.layers.dense({
+        units: 144,
+        activation: 'relu',
+        kernelRegularizer: l2Reg,
+      })
+    );
     model.add(tf.layers.dense({ units: vocabSize, activation: 'softmax' }));
   } else {
     model.add(
       tf.layers.embedding({
         inputDim: vocabSize,
-        outputDim: 40,
+        outputDim: 36,
         inputLength: seqLen,
       })
     );
@@ -209,8 +219,10 @@ export function createLanguageModel(
       tf.layers.gru({
         units: 112,
         returnSequences: false,
+        kernelRegularizer: l2Reg,
       })
     );
+    model.add(tf.layers.layerNormalization());
     model.add(tf.layers.dense({ units: vocabSize, activation: 'softmax' }));
   }
 

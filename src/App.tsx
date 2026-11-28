@@ -43,7 +43,7 @@ export default function App() {
   const [corpus, setCorpus] = useState<string>(DATASET_PRESETS[0].corpus);
   const [arch, setArch] = useState<ModelArchitecture>('conv1d');
   const [targetEpochs, setTargetEpochs] = useState<number>(60);
-  const [learningRate, setLearningRate] = useState<number>(0.008);
+  const [learningRate, setLearningRate] = useState<number>(0.0025);
   const [bpeMergesLimit, setBpeMergesLimit] = useState<number>(140);
   const [temperature, setTemperature] = useState<number>(0.35);
 
@@ -174,6 +174,10 @@ export default function App() {
     const { xs, ys } = prepareTrainingTensors(cleanText, tokenizer);
     const startEpoch = resetFirst ? 0 : currentEpoch;
 
+    let bestLoss = Infinity;
+    let bestWeights: tf.Tensor[] = [];
+    let lastLoss = Infinity;
+
     try {
       await model.fit(xs, ys, {
         epochs: epochsToRun,
@@ -190,6 +194,13 @@ export default function App() {
                 ? logs.accuracy
                 : 0;
 
+            lastLoss = lossVal;
+            if (Number.isFinite(lossVal) && lossVal < bestLoss) {
+              bestLoss = lossVal;
+              bestWeights.forEach((t) => t.dispose());
+              bestWeights = model.getWeights().map((w) => w.clone());
+            }
+
             setHistory((prev) => [
               ...prev,
               { epoch: absEpoch, loss: lossVal, accuracy: accVal },
@@ -202,11 +213,20 @@ export default function App() {
           },
         },
       });
+
+      // If high LR caused late-epoch divergence, restore best checkpoint weights cleanly
+      if (bestWeights.length > 0 && (!Number.isFinite(lastLoss) || lastLoss > bestLoss * 1.45)) {
+        model.setWeights(bestWeights);
+        setFeedbackNotice(
+          `Автозащита: на поздних эпохах шаг был слишком резким, поэтому восстановлены лучшие веса (Loss ${bestLoss.toFixed(3)}).`
+        );
+      }
     } catch (err) {
       setTrainError(
         err instanceof Error ? `Ошибка TensorFlow: ${err.message}` : 'Сбой при обучении модели.'
       );
     } finally {
+      bestWeights.forEach((t) => t.dispose());
       xs.dispose();
       ys.dispose();
       setIsTraining(false);
@@ -630,15 +650,15 @@ export default function App() {
                       Скорость (LR)
                     </label>
                     <span className="font-mono text-slate-900 font-semibold tabular-nums">
-                      {learningRate.toFixed(3)}
+                      {learningRate.toFixed(4)}
                     </span>
                   </div>
                   <input
                     id="lr-slider"
                     type="range"
-                    min={0.002}
-                    max={0.02}
-                    step={0.002}
+                    min={0.0005}
+                    max={0.006}
+                    step={0.0005}
                     value={learningRate}
                     disabled={isTraining}
                     onChange={(e) => setLearningRate(Number(e.target.value))}

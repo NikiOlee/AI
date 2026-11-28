@@ -9,7 +9,7 @@ export function LossChart({ history, targetEpochs }: LossChartProps) {
   const width = 460;
   const height = 168;
   const padLeft = 40;
-  const padRight = 16;
+  const padRight = 38;
   const padTop = 14;
   const padBottom = 26;
 
@@ -64,6 +64,7 @@ export function LossChart({ history, targetEpochs }: LossChartProps) {
         {yTicks.map((ratio) => {
           const y = padTop + (1 - ratio) * plotH;
           const label = (ratio * maxLoss).toFixed(1);
+          const pctLabel = `${Math.round(ratio * 100)}%`;
           return (
             <g key={ratio}>
               <line
@@ -81,6 +82,14 @@ export function LossChart({ history, targetEpochs }: LossChartProps) {
                 className="fill-slate-400 text-[10px] font-mono tabular-nums"
               >
                 {label}
+              </text>
+              <text
+                x={width - padRight + 6}
+                y={y + 3.5}
+                textAnchor="start"
+                className="fill-emerald-600/80 text-[10px] font-mono tabular-nums"
+              >
+                {pctLabel}
               </text>
             </g>
           );
