@@ -1,3 +1,4 @@
+import { ThumbsUp, ThumbsDown } from 'lucide-react';
 import { encodeText, formatTokenDisplay, type BpeTokenizer } from '../lib/bpeTokenizer';
 import { SEQ_LEN, type TokenCandidate } from '../lib/neuralTrainer';
 
@@ -5,10 +6,14 @@ interface PromptFeedInspectorProps {
   question: string;
   generatedAnswer: string;
   isGenerating: boolean;
+  isReinforcing: boolean;
+  feedbackNotice: string | null;
   topCandidates: TokenCandidate[];
   epoch: number;
   temperature: number;
   tokenizer: BpeTokenizer | null;
+  onReward: () => void;
+  onPenalty: () => void;
 }
 
 const TOKEN_TONES = [
@@ -22,10 +27,14 @@ export function PromptFeedInspector({
   question,
   generatedAnswer,
   isGenerating,
+  isReinforcing,
+  feedbackNotice,
   topCandidates,
   epoch,
   temperature,
   tokenizer,
+  onReward,
+  onPenalty,
 }: PromptFeedInspectorProps) {
   const cleanQ = question.trim() || 'Привет.';
   const prefix = `Пользователь: ${cleanQ}\nНейросеть: `;
@@ -36,6 +45,7 @@ export function PromptFeedInspector({
     : { ids: [], tokens: [], bpeDisplayTokens: [] };
   const totalModelTokens = encoded.tokens.length;
   const visibleBpeTokens = encoded.bpeDisplayTokens;
+  const canGiveFeedback = generatedAnswer.trim().length > 0 && !isGenerating && !isReinforcing;
 
   return (
     <div className="space-y-5">
@@ -62,6 +72,37 @@ export function PromptFeedInspector({
               }`}
               aria-hidden="true"
             />
+          </div>
+        </div>
+
+        {/* Система кнута и пряника (RLHF-подкрепление) */}
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-3 p-3 bg-slate-50 border border-slate-200 rounded-lg">
+          <div className="text-xs text-slate-600 leading-snug">
+            <span className="font-semibold text-slate-900">Кнут и пряник:</span>{' '}
+            {feedbackNotice
+              ? feedbackNotice
+              : 'Похвали хороший ответ, чтобы закрепить веса, или оштрафуй плохой — нейросеть сразу передумает.'}
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={!canGiveFeedback}
+              onClick={onReward}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+            >
+              <ThumbsUp className="w-3.5 h-3.5" aria-hidden="true" />
+              Пряник (молодец)
+            </button>
+            <button
+              type="button"
+              disabled={!canGiveFeedback}
+              onClick={onPenalty}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-red-800 bg-red-50 hover:bg-red-100 border border-red-200 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+            >
+              <ThumbsDown className="w-3.5 h-3.5" aria-hidden="true" />
+              Кнут (не то!)
+            </button>
           </div>
         </div>
       </div>

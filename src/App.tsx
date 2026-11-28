@@ -14,6 +14,7 @@ import {
 import { DATASET_PRESETS } from './data/presets';
 import { trainBpeTokenizer, type BpeTokenizer } from './lib/bpeTokenizer';
 import {
+  applyFeedbackReinforcement,
   buildInferencePrompt,
   createLanguageModel,
   hasSpeakerLeakPrefix,
@@ -34,6 +35,7 @@ interface ChatLogEntry {
   epoch: number;
   temperature: number;
   arch: ModelArchitecture;
+  feedback?: 'reward' | 'penalty';
 }
 
 export default function App() {
@@ -57,6 +59,10 @@ export default function App() {
   const [question, setQuestion] = useState<string>('Привет.');
   const [generatedAnswer, setGeneratedAnswer] = useState<string>('');
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
+  const [isReinforcing, setIsReinforcing] = useState<boolean>(false);
+  const [feedbackNotice, setFeedbackNotice] = useState<string | null>(null);
+  const [rewardCount, setRewardCount] = useState<number>(0);
+  const [penaltyCount, setPenaltyCount] = useState<number>(0);
   const [topCandidates, setTopCandidates] = useState<TokenCandidate[]>([]);
   const [chatHistory, setChatHistory] = useState<ChatLogEntry[]>([]);
 
@@ -96,6 +102,9 @@ export default function App() {
     setHistory([]);
     setGeneratedAnswer('');
     setTopCandidates([]);
+    setFeedbackNotice(null);
+    setRewardCount(0);
+    setPenaltyCount(0);
     setTrainError(null);
   };
 
@@ -141,6 +150,7 @@ export default function App() {
       return;
     }
     setTrainError(null);
+    setFeedbackNotice(null);
 
     if (resetFirst) {
       initFreshModel(cleanText, arch, learningRate, bpeMergesLimit);
@@ -233,7 +243,7 @@ export default function App() {
     setCorpus((prev) => prev.trimEnd() + template);
   };
 
-  const handleAskFull = async (customQuestion?: string) => {
+  const handleAskFull = async (customQuestion?: string, keepFeedbackNotice: boolean = false) => {
     if (isGenerating) {
       stopGeneratingRef.current = true;
       return;
@@ -247,6 +257,9 @@ export default function App() {
     const qText = (customQuestion ?? question).trim() || 'Привет.';
     if (customQuestion !== undefined) {
       setQuestion(customQuestion);
+    }
+    if (!keepFeedbackNotice) {
+      setFeedbackNotice(null);
     }
 
     setIsGenerating(true);
@@ -285,8 +298,7 @@ export default function App() {
         accumulated = candidateText;
         setGeneratedAnswer(accumulated);
 
-        // Smooth visible token-by-token streaming
-        await new Promise((resolve) => setTimeout(resolve, 45));
+        await new Promise((resolve) => setTimeout(resolve, 40));
       }
 
       const finalAnswer = sanitizeGeneratedReply(accumulated);
@@ -302,7 +314,7 @@ export default function App() {
             temperature,
             arch,
           },
-          ...prev.slice(0, 9),
+          ...prev.slice(0, 11),
         ]);
       }
     } finally {
@@ -311,7 +323,7 @@ export default function App() {
   };
 
   const handleStepOneToken = async () => {
-    if (isGenerating) return;
+    if (isGenerating || isReinforcing) return;
     ensureModelSynced();
     const model = modelRef.current;
     const tokenizer = tokenizerRef.current;
@@ -333,6 +345,59 @@ export default function App() {
         setGeneratedAnswer(nextText);
       }
     }
+  };
+
+  const handleReward = async () => {
+    if (!modelRef.current || !tokenizerRef.current || !generatedAnswer.trim() || isReinforcing) {
+      return;
+    }
+    setIsReinforcing(true);
+    try {
+      const { adjustedTokens } = await applyFeedbackReinforcement(
+        modelRef.current,
+        question,
+        generatedAnswer,
+        tokenizerRef.current,
+        'reward'
+      );
+      setRewardCount((c) => c + 1);
+      setFeedbackNotice(
+        `Пряник выдан: закреплено ${adjustedTokens} токенов ответа в весах TensorFlow.`
+      );
+      setChatHistory((prev) =>
+        prev.map((entry, idx) => (idx === 0 ? { ...entry, feedback: 'reward' } : entry))
+      );
+    } finally {
+      setIsReinforcing(false);
+    }
+  };
+
+  const handlePenalty = async () => {
+    if (!modelRef.current || !tokenizerRef.current || !generatedAnswer.trim() || isReinforcing) {
+      return;
+    }
+    setIsReinforcing(true);
+    try {
+      const { adjustedTokens } = await applyFeedbackReinforcement(
+        modelRef.current,
+        question,
+        generatedAnswer,
+        tokenizerRef.current,
+        'penalty'
+      );
+      setPenaltyCount((c) => c + 1);
+      setFeedbackNotice(
+        `Кнут применён: снижена вероятность ${adjustedTokens} стартовых токенов, пробуем новый ответ...`
+      );
+      setChatHistory((prev) =>
+        prev.map((entry, idx) => (idx === 0 ? { ...entry, feedback: 'penalty' } : entry))
+      );
+    } finally {
+      setIsReinforcing(false);
+    }
+
+    // Immediately regenerate a fresh answer after penalty
+    await handleAskFull(question, true);
   };
 
   const activePreset = DATASET_PRESETS.find((p) => p.id === activePresetId) ?? DATASET_PRESETS[0];
@@ -374,7 +439,7 @@ export default function App() {
               href="#inference"
               className="hover:text-slate-900 transition-colors whitespace-nowrap shrink-0"
             >
-              BPE-токены
+              Кнут и пряник
             </a>
             <a
               href="#history"
@@ -407,10 +472,10 @@ export default function App() {
         {/* Intro Strip */}
         <section className="max-w-3xl space-y-3">
           <h1 className="font-display text-2xl sm:text-3xl lg:text-[34px] font-bold tracking-tight text-slate-900 leading-tight [text-wrap:balance]">
-            Обучалка нейросети на TensorFlow с настоящей BPE-токенизацией
+            Обучалка нейросети на TensorFlow с BPE-токенами и системой кнута и пряника
           </h1>
           <p className="text-base text-slate-600 leading-relaxed">
-            Токенизатор сам находит частые слова и подслова, обучает модель на диалогах <span className="font-mono text-sm text-slate-800">Пользователь / Нейросеть</span>, а при ответе угадывает продолжение по токенам и останавливается ровно в конце реплики.
+            Обучи модель на большом наборе диалогов <span className="font-mono text-sm text-slate-800">Пользователь / Нейросеть</span>, задай свой вопрос и воспитывай ответы: хвали удачные пряником или штрафуй неудачные кнутом.
           </p>
           <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 pt-1 tabular-nums">
             <span>TensorFlow.js ({backendName})</span>
@@ -418,6 +483,8 @@ export default function App() {
             <span>BPE-словарь: {vocabSize || '—'} токенов ({mergeCount} слияний)</span>
             <span aria-hidden="true">·</span>
             <span>Параметры: {paramCount ? paramCount.toLocaleString('ru-RU') : '—'}</span>
+            <span aria-hidden="true">·</span>
+            <span>Пряники: {rewardCount} / Кнуты: {penaltyCount}</span>
             <span aria-hidden="true">·</span>
             <span className={currentEpoch >= 25 ? 'text-emerald-700 font-semibold' : 'text-amber-700 font-semibold'}>
               {epochReadinessLabel}
@@ -438,7 +505,7 @@ export default function App() {
                   01. Тренировочные диалоги
                 </h2>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Из них автоматически строится словарь BPE-токенов
+                  Каждая пара учится отдельно, чтобы вопросы не путались с первым ответом
                 </p>
               </div>
               <button
@@ -483,7 +550,7 @@ export default function App() {
                 value={corpus}
                 onChange={(e) => setCorpus(e.target.value)}
                 disabled={isTraining}
-                rows={9}
+                rows={10}
                 spellCheck={false}
                 className="w-full font-mono text-xs leading-relaxed text-slate-800 bg-slate-50 border border-slate-200 rounded-lg p-3.5 focus:outline-none focus:ring-2 focus:ring-sky-500 focus:border-sky-500 disabled:opacity-70"
               />
@@ -679,10 +746,10 @@ export default function App() {
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <h2 className="font-display text-lg font-semibold text-slate-900">
-                    02. Проверка ответа (по BPE-токенам)
+                    02. Проверка ответа и воспитание модели
                   </h2>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Вопрос заворачивается в «Пользователь: … / Нейросеть: » и предсказывается по словам и подсловам
+                    Вопрос заворачивается в «Пользователь: … / Нейросеть: » и предсказывается по BPE-токенам
                   </p>
                 </div>
 
@@ -734,14 +801,16 @@ export default function App() {
                   onChange={(e) => {
                     setQuestion(e.target.value);
                     setGeneratedAnswer('');
+                    setFeedbackNotice(null);
                   }}
-                  placeholder="Напиши вопрос, например: Привет."
+                  placeholder="Напиши вопрос, например: Что ты сделала?"
                   className="flex-1 px-4 py-2.5 text-sm bg-slate-50 border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500 focus:border-sky-500"
                 />
                 <div className="flex items-center gap-2 shrink-0">
                   <button
                     type="submit"
-                    className="inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    disabled={isReinforcing}
+                    className="inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
                   >
                     <Send className="w-4 h-4" aria-hidden="true" />
                     {isGenerating ? 'Стоп' : 'Спросить'}
@@ -749,7 +818,7 @@ export default function App() {
                   <button
                     type="button"
                     onClick={handleStepOneToken}
-                    disabled={isGenerating}
+                    disabled={isGenerating || isReinforcing}
                     title="Угадать ровно один следующий BPE-токен"
                     className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
                   >
@@ -781,15 +850,19 @@ export default function App() {
                 />
               </div>
 
-              {/* Raw Prompt Feed + BPE Tokens + Top-5 Softmax Inspector */}
+              {/* Raw Prompt Feed + Reward/Penalty + BPE Tokens + Softmax Inspector */}
               <PromptFeedInspector
                 question={question}
                 generatedAnswer={generatedAnswer}
                 isGenerating={isGenerating}
+                isReinforcing={isReinforcing}
+                feedbackNotice={feedbackNotice}
                 topCandidates={topCandidates}
                 epoch={currentEpoch}
                 temperature={temperature}
                 tokenizer={activeTokenizer}
+                onReward={handleReward}
+                onPenalty={handlePenalty}
               />
             </div>
 
@@ -801,7 +874,7 @@ export default function App() {
                     03. Дневник эволюции ответов
                   </h2>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Сравни, как менялись ответы одной и той же модели от нулевой эпохи к финальной
+                    Сравни ответы до обучения, после обучения и после кнута и пряника
                   </p>
                 </div>
                 {chatHistory.length > 0 && (
@@ -824,6 +897,12 @@ export default function App() {
                           Эпоха {item.epoch} · Температура {item.temperature.toFixed(2)} ·{' '}
                           {item.arch === 'conv1d' ? 'Conv1D' : 'GRU'}
                         </span>
+                        {item.feedback === 'reward' && (
+                          <span className="font-semibold text-emerald-700">Пряник</span>
+                        )}
+                        {item.feedback === 'penalty' && (
+                          <span className="font-semibold text-red-700">Кнут</span>
+                        )}
                       </div>
                       <div className="text-sm text-slate-700">
                         <span className="font-semibold text-slate-900">Пользователь:</span>{' '}
@@ -838,7 +917,7 @@ export default function App() {
                 </div>
               ) : (
                 <div className="py-6 px-4 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-500 text-center">
-                  Задай первый вопрос на 0-й эпохе, потом нажми «Обучить нейросеть» и задай тот же вопрос снова — разница будет видна сразу.
+                  Задай первый вопрос на 0-й эпохе, потом нажми «Обучить нейросеть» и попробуй кнут и пряник на ответах.
                 </div>
               )}
             </div>
@@ -853,35 +932,35 @@ export default function App() {
           <div className="flex items-center gap-2.5">
             <Brain className="w-5 h-5 text-sky-600" aria-hidden="true" />
             <h2 className="font-display text-lg font-semibold text-slate-900">
-              Как устроена BPE-токенизация и угадывание ответа?
+              Как работают BPE-токены и система кнута и пряника?
             </h2>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
             <div className="space-y-1.5">
               <h3 className="text-sm font-semibold text-slate-900">
-                1. Сборка BPE-словаря
+                1. Раздельные пары при обучении
               </h3>
               <p className="text-sm text-slate-600 leading-relaxed">
-                Алгоритм Byte-Pair Encoding находит самые частые пары символов и склеивает их в целые слова и корни (<span className="font-mono text-xs text-slate-800">Привет</span>, <span className="font-mono text-xs text-slate-800">дела</span>). Редкие слова разбиваются на знакомые кусочки без потери смысла.
+                Каждый диалог обучается с одинаковым <span className="font-mono text-xs text-slate-800">&lt;PAD&gt;</span>-выравниванием слева, поэтому модель ориентируется на слова вопроса, а не скатывается в самый первый ответ файла.
               </p>
             </div>
 
             <div className="space-y-1.5">
               <h3 className="text-sm font-semibold text-slate-900">
-                2. Трюк с подстановкой промпта
+                2. Пряник (закрепление)
               </h3>
               <p className="text-sm text-slate-600 leading-relaxed">
-                Когда ты вводишь вопрос, он превращается в последовательность ID токенов для строки <span className="font-mono text-xs text-slate-800">Пользователь: …\nНейросеть: </span> — модель учится продолжать именно реплику бота.
+                Кнопка «Пряник» запускает несколько шагов градиентного спуска в TensorFlow конкретно на текущем удачном ответе, поднимая уверенность модели именно для этого вопроса.
               </p>
             </div>
 
             <div className="space-y-1.5">
               <h3 className="text-sm font-semibold text-slate-900">
-                3. Контроль границ реплики
+                3. Кнут (переучивание)
               </h3>
               <p className="text-sm text-slate-600 leading-relaxed">
-                Символ переноса строки <span className="font-mono text-xs text-slate-800">↵</span> работает как стоп-сигнал, а токены с ролью «Пользователь» заблокированы при генерации, чтобы нейросеть не отвечала сама себе.
+                Кнопка «Кнут» обнуляет целевую вероятность первых токенов плохого ответа и переносит её на альтернативы — нейросеть сразу снижает вес ошибки и пробует другой вариант.
               </p>
             </div>
           </div>

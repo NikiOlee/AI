@@ -58,39 +58,105 @@ export function encodeContextWindow(
   };
 }
 
+interface ParsedDialogueTurn {
+  promptPrefix: string;
+  replyText: string;
+}
+
+/**
+ * Splits the corpus into individual "Пользователь: ...\nНейросеть: ..." turns
+ * so every turn gets clean left <PAD> alignment identical to inference time!
+ */
+function parseDialogueTurns(corpus: string): ParsedDialogueTurn[] {
+  const lines = corpus.replace(/\r\n/g, '\n').split('\n');
+  const turns: ParsedDialogueTurn[] = [];
+  let currentUserQuestion: string | null = null;
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    const userMatch = line.match(/^Пользователь\s*:\s*(.*)$/i);
+    if (userMatch) {
+      currentUserQuestion = userMatch[1].trim();
+      continue;
+    }
+
+    const botMatch = line.match(/^Нейросеть\s*:\s*(.*)$/i);
+    if (botMatch && currentUserQuestion !== null) {
+      const reply = botMatch[1].trim();
+      if (reply.length > 0) {
+        turns.push({
+          promptPrefix: `Пользователь: ${currentUserQuestion}\nНейросеть: `,
+          replyText: reply,
+        });
+      }
+      currentUserQuestion = null;
+    }
+  }
+
+  return turns;
+}
+
+function pushLeftPaddedRow(
+  rowsX: number[][],
+  rowsY: number[],
+  prefixIds: number[],
+  targetId: number,
+  seqLen: number
+) {
+  const sliced = prefixIds.slice(-seqLen);
+  const padCount = Math.max(0, seqLen - sliced.length);
+  const row = new Array<number>(seqLen).fill(0);
+  for (let j = 0; j < sliced.length; j++) {
+    row[padCount + j] = sliced[j];
+  }
+  rowsX.push(row);
+  rowsY.push(targetId);
+}
+
 export function prepareTrainingTensors(
   corpus: string,
   tokenizer: BpeTokenizer,
   seqLen: number = SEQ_LEN
 ): { xs: tf.Tensor2D; ys: tf.Tensor2D; tokenCount: number } {
-  const { ids } = encodeText(corpus.trim(), tokenizer);
-  const numSamples = Math.max(1, ids.length - 1);
-  const xFlat = new Int32Array(numSamples * seqLen);
-  const yIndices = new Int32Array(numSamples);
+  const turns = parseDialogueTurns(corpus);
+  const rowsX: number[][] = [];
+  const rowsY: number[] = [];
 
-  for (let i = 1; i < ids.length; i++) {
-    const start = Math.max(0, i - seqLen);
-    const prefix = ids.slice(start, i);
-    const padCount = seqLen - prefix.length;
-    const rowOffset = (i - 1) * seqLen;
+  if (turns.length > 0) {
+    // Train specifically on isolated turns so EVERY question gets <PAD> alignment
+    // and never leaks context from the previous turn in the file
+    for (const turn of turns) {
+      const prefixIds = encodeText(turn.promptPrefix, tokenizer).ids;
+      const replyIds = encodeText(`${turn.replyText}\n`, tokenizer).ids;
 
-    for (let p = 0; p < padCount; p++) {
-      xFlat[rowOffset + p] = 0;
+      let runningPrefix = [...prefixIds];
+      for (const targetId of replyIds) {
+        pushLeftPaddedRow(rowsX, rowsY, runningPrefix, targetId, seqLen);
+        runningPrefix.push(targetId);
+      }
     }
-    for (let j = 0; j < prefix.length; j++) {
-      xFlat[rowOffset + padCount + j] = prefix[j];
+  } else {
+    // Fallback for freeform text without "Пользователь:/Нейросеть:" markers
+    const { ids } = encodeText(corpus.trim(), tokenizer);
+    for (let i = 1; i < ids.length; i++) {
+      pushLeftPaddedRow(rowsX, rowsY, ids.slice(0, i), ids[i], seqLen);
     }
-
-    yIndices[i - 1] = ids[i];
   }
 
-  const xs = tf.tensor2d(Array.from(xFlat), [numSamples, seqLen], 'int32');
+  if (rowsX.length === 0) {
+    rowsX.push(new Array<number>(seqLen).fill(0));
+    rowsY.push(2);
+  }
+
+  const xs = tf.tensor2d(rowsX, [rowsX.length, seqLen], 'int32');
   const ys = tf.tidy(() => {
-    const idxTensor = tf.tensor1d(Array.from(yIndices), 'int32');
+    const idxTensor = tf.tensor1d(rowsY, 'int32');
     return tf.oneHot(idxTensor, tokenizer.modelVocab.length) as tf.Tensor2D;
   });
 
-  return { xs, ys, tokenCount: ids.length };
+  return { xs, ys, tokenCount: rowsX.length };
 }
 
 export function createLanguageModel(
@@ -105,7 +171,7 @@ export function createLanguageModel(
     model.add(
       tf.layers.embedding({
         inputDim: vocabSize,
-        outputDim: 32,
+        outputDim: 40,
         inputLength: seqLen,
       })
     );
@@ -114,24 +180,34 @@ export function createLanguageModel(
         filters: 64,
         kernelSize: 3,
         strides: 1,
+        padding: 'same',
+        activation: 'relu',
+      })
+    );
+    model.add(
+      tf.layers.conv1d({
+        filters: 48,
+        kernelSize: 3,
+        strides: 1,
         padding: 'valid',
         activation: 'relu',
       })
     );
     model.add(tf.layers.flatten());
-    model.add(tf.layers.dense({ units: 128, activation: 'relu' }));
+    model.add(tf.layers.dropout({ rate: 0.12 }));
+    model.add(tf.layers.dense({ units: 160, activation: 'relu' }));
     model.add(tf.layers.dense({ units: vocabSize, activation: 'softmax' }));
   } else {
     model.add(
       tf.layers.embedding({
         inputDim: vocabSize,
-        outputDim: 32,
+        outputDim: 40,
         inputLength: seqLen,
       })
     );
     model.add(
       tf.layers.gru({
-        units: 96,
+        units: 112,
         returnSequences: false,
       })
     );
@@ -249,6 +325,117 @@ export async function predictNextToken(
     contextTokens: windowTokens,
     contextIds: windowIds,
   };
+}
+
+/**
+ * Система кнута и пряника (RLHF-дообучение весов на месте):
+ * - 'reward' (Пряник): усиливает вероятности выбранных токенов для этого вопроса.
+ * - 'penalty' (Кнут): зануляет вероятность первых токенов плохого ответа
+ *   и перераспределяет вес на альтернативные варианты ответа.
+ */
+export async function applyFeedbackReinforcement(
+  model: tf.LayersModel,
+  question: string,
+  answer: string,
+  tokenizer: BpeTokenizer,
+  feedback: 'reward' | 'penalty',
+  seqLen: number = SEQ_LEN
+): Promise<{ adjustedTokens: number; lossAfter: number }> {
+  const promptPrefix = buildInferencePrompt(question);
+  const prefixIds = encodeText(promptPrefix, tokenizer).ids;
+  const answerText = feedback === 'reward' ? `${answer.trim()}\n` : answer.trim();
+  const replyIds = encodeText(answerText, tokenizer).ids;
+
+  if (replyIds.length === 0) {
+    return { adjustedTokens: 0, lossAfter: 0 };
+  }
+
+  const vocabSize = tokenizer.modelVocab.length;
+  const rowsX: number[][] = [];
+  const rowsY: number[][] = [];
+
+  if (feedback === 'reward') {
+    const running = [...prefixIds];
+    for (const targetId of replyIds) {
+      const row = new Array<number>(seqLen).fill(0);
+      const sliced = running.slice(-seqLen);
+      const pad = seqLen - sliced.length;
+      for (let j = 0; j < sliced.length; j++) row[pad + j] = sliced[j];
+      rowsX.push(row);
+
+      const oneHot = new Array<number>(vocabSize).fill(0);
+      oneHot[targetId] = 1;
+      rowsY.push(oneHot);
+
+      running.push(targetId);
+    }
+  } else {
+    // Кнут: особенно сильно штрафуем стартовые токены, уводящие ответ не туда (до 6 токенов)
+    const stepsToPenalize = Math.min(replyIds.length, 6);
+    const running = [...prefixIds];
+
+    for (let step = 0; step < stepsToPenalize; step++) {
+      const badTokenId = replyIds[step];
+      const row = new Array<number>(seqLen).fill(0);
+      const sliced = running.slice(-seqLen);
+      const pad = seqLen - sliced.length;
+      for (let j = 0; j < sliced.length; j++) row[pad + j] = sliced[j];
+
+      const inputTensor = tf.tensor2d([row], [1, seqLen], 'int32');
+      const predTensor = model.predict(inputTensor) as tf.Tensor;
+      const probs = await predTensor.data();
+      inputTensor.dispose();
+      predTensor.dispose();
+
+      const antiTarget = new Array<number>(vocabSize).fill(0);
+      let altSum = 0;
+      for (let i = 2; i < vocabSize; i++) {
+        if (i === badTokenId) continue;
+        const tok = tokenizer.idToToken[i] ?? '';
+        if (isDisallowedReplyToken(tok, step > 0)) continue;
+        // Slightly flatten alternative probabilities so other learned answers surface
+        const weight = Math.pow(Math.max(probs[i], 1e-6), 0.75);
+        antiTarget[i] = weight;
+        altSum += weight;
+      }
+
+      if (altSum > 0) {
+        for (let i = 0; i < vocabSize; i++) {
+          antiTarget[i] /= altSum;
+        }
+        rowsX.push(row);
+        rowsY.push(antiTarget);
+      }
+
+      running.push(badTokenId);
+    }
+  }
+
+  if (rowsX.length === 0) {
+    return { adjustedTokens: 0, lossAfter: 0 };
+  }
+
+  const xs = tf.tensor2d(rowsX, [rowsX.length, seqLen], 'int32');
+  const ys = tf.tensor2d(rowsY, [rowsY.length, vocabSize], 'float32');
+
+  let lossAfter = 0;
+  try {
+    const history = await model.fit(xs, ys, {
+      epochs: feedback === 'reward' ? 5 : 6,
+      batchSize: Math.min(16, rowsX.length),
+      shuffle: true,
+      verbose: 0,
+    });
+    const losses = history.history.loss as number[] | undefined;
+    if (losses && losses.length > 0) {
+      lossAfter = losses[losses.length - 1];
+    }
+  } finally {
+    xs.dispose();
+    ys.dispose();
+  }
+
+  return { adjustedTokens: rowsX.length, lossAfter };
 }
 
 function extractTopCandidates(
