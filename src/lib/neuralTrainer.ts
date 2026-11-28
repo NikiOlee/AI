@@ -1,13 +1,13 @@
 import * as tf from '@tensorflow/tfjs';
+import {
+  encodeText,
+  formatTokenDisplay,
+  PAD_TOKEN,
+  UNK_TOKEN,
+  type BpeTokenizer,
+} from './bpeTokenizer';
 
 export type ModelArchitecture = 'conv1d' | 'gru';
-
-export interface Vocab {
-  chars: string[];
-  charToIdx: Record<string, number>;
-  idxToChar: Record<number, string>;
-  padToken: string;
-}
 
 export interface TrainingMetrics {
   epoch: number;
@@ -16,83 +16,61 @@ export interface TrainingMetrics {
 }
 
 export interface TokenCandidate {
-  char: string;
-  displayChar: string;
+  token: string;
+  displayToken: string;
+  id: number;
   probability: number;
 }
 
 export interface StepPrediction {
-  chosenChar: string;
+  chosenToken: string;
+  chosenId: number;
   topCandidates: TokenCandidate[];
-  contextWindow: string;
+  contextTokens: string[];
+  contextIds: number[];
 }
 
-export const SEQ_LEN = 32;
-export const PAD_TOKEN = '\0';
-
-export function formatDisplayChar(ch: string): string {
-  if (ch === '\n') return '↵ (новая строка)';
-  if (ch === ' ') return '␣ (пробел)';
-  if (ch === '\t') return '⇥ (таб)';
-  return ch;
-}
-
-export function buildVocab(corpus: string): Vocab {
-  const unique = Array.from(new Set(corpus.split(''))).filter((c) => c !== PAD_TOKEN);
-  // Ensure newline and space exist so dialogue turn boundaries work
-  if (!unique.includes('\n')) unique.push('\n');
-  if (!unique.includes(' ')) unique.push(' ');
-
-  const chars = [PAD_TOKEN, ...unique];
-  const charToIdx: Record<string, number> = {};
-  const idxToChar: Record<number, string> = {};
-
-  chars.forEach((ch, idx) => {
-    charToIdx[ch] = idx;
-    idxToChar[idx] = ch;
-  });
-
-  return { chars, charToIdx, idxToChar, padToken: PAD_TOKEN };
-}
+export const SEQ_LEN = 16;
 
 export function encodeContextWindow(
   text: string,
-  vocab: Vocab,
+  tokenizer: BpeTokenizer,
   seqLen: number = SEQ_LEN
-): { indices: number[]; windowText: string } {
-  const sliced = text.slice(-seqLen);
-  const padCount = Math.max(0, seqLen - sliced.length);
-  const indices: number[] = [];
+): { ids: number[]; windowTokens: string[]; windowIds: number[] } {
+  const { ids: allIds, tokens: allTokens } = encodeText(text, tokenizer);
+  const slicedIds = allIds.slice(-seqLen);
+  const slicedTokens = allTokens.slice(-seqLen);
+
+  const padCount = Math.max(0, seqLen - slicedIds.length);
+  const paddedIds: number[] = [];
 
   for (let i = 0; i < padCount; i++) {
-    indices.push(0);
+    paddedIds.push(0);
   }
-  for (let i = 0; i < sliced.length; i++) {
-    const ch = sliced[i];
-    if (vocab.charToIdx[ch] !== undefined) {
-      indices.push(vocab.charToIdx[ch]);
-    } else {
-      // Fallback unknown characters to space or pad
-      indices.push(vocab.charToIdx[' '] ?? 0);
-    }
+  for (let i = 0; i < slicedIds.length; i++) {
+    paddedIds.push(slicedIds[i]);
   }
 
-  return { indices, windowText: sliced };
+  return {
+    ids: paddedIds,
+    windowTokens: slicedTokens,
+    windowIds: slicedIds,
+  };
 }
 
 export function prepareTrainingTensors(
   corpus: string,
-  vocab: Vocab,
+  tokenizer: BpeTokenizer,
   seqLen: number = SEQ_LEN
-): { xs: tf.Tensor2D; ys: tf.Tensor2D; sampleCount: number } {
-  const cleanCorpus = corpus.trim();
-  const numSamples = Math.max(1, cleanCorpus.length - 1);
+): { xs: tf.Tensor2D; ys: tf.Tensor2D; tokenCount: number } {
+  const { ids } = encodeText(corpus.trim(), tokenizer);
+  const numSamples = Math.max(1, ids.length - 1);
   const xFlat = new Int32Array(numSamples * seqLen);
   const yIndices = new Int32Array(numSamples);
 
-  for (let i = 1; i < cleanCorpus.length; i++) {
+  for (let i = 1; i < ids.length; i++) {
     const start = Math.max(0, i - seqLen);
-    const prefix = cleanCorpus.slice(start, i);
+    const prefix = ids.slice(start, i);
     const padCount = seqLen - prefix.length;
     const rowOffset = (i - 1) * seqLen;
 
@@ -100,20 +78,19 @@ export function prepareTrainingTensors(
       xFlat[rowOffset + p] = 0;
     }
     for (let j = 0; j < prefix.length; j++) {
-      xFlat[rowOffset + padCount + j] = vocab.charToIdx[prefix[j]] ?? 0;
+      xFlat[rowOffset + padCount + j] = prefix[j];
     }
 
-    const targetChar = cleanCorpus[i];
-    yIndices[i - 1] = vocab.charToIdx[targetChar] ?? 0;
+    yIndices[i - 1] = ids[i];
   }
 
   const xs = tf.tensor2d(Array.from(xFlat), [numSamples, seqLen], 'int32');
   const ys = tf.tidy(() => {
     const idxTensor = tf.tensor1d(Array.from(yIndices), 'int32');
-    return tf.oneHot(idxTensor, vocab.chars.length) as tf.Tensor2D;
+    return tf.oneHot(idxTensor, tokenizer.vocab.length) as tf.Tensor2D;
   });
 
-  return { xs, ys, sampleCount: numSamples };
+  return { xs, ys, tokenCount: ids.length };
 }
 
 export function createLanguageModel(
@@ -128,22 +105,13 @@ export function createLanguageModel(
     model.add(
       tf.layers.embedding({
         inputDim: vocabSize,
-        outputDim: 20,
+        outputDim: 32,
         inputLength: seqLen,
       })
     );
     model.add(
       tf.layers.conv1d({
         filters: 64,
-        kernelSize: 3,
-        strides: 1,
-        padding: 'valid',
-        activation: 'relu',
-      })
-    );
-    model.add(
-      tf.layers.conv1d({
-        filters: 32,
         kernelSize: 3,
         strides: 1,
         padding: 'valid',
@@ -157,7 +125,7 @@ export function createLanguageModel(
     model.add(
       tf.layers.embedding({
         inputDim: vocabSize,
-        outputDim: 24,
+        outputDim: 32,
         inputLength: seqLen,
       })
     );
@@ -179,66 +147,92 @@ export function createLanguageModel(
   return model;
 }
 
-export async function predictNextCharacter(
+function isDisallowedReplyToken(token: string, allowEndOfTurn: boolean): boolean {
+  if (token === PAD_TOKEN || token === UNK_TOKEN) return true;
+  if (!allowEndOfTurn && token === '\n') return true;
+  const lower = token.toLowerCase();
+  // Never emit speaker labels inside the bot's own answer
+  if (lower.includes('пользовател') || lower.includes('нейросет')) {
+    return true;
+  }
+  return false;
+}
+
+export async function predictNextToken(
   model: tf.LayersModel,
   fullContext: string,
-  vocab: Vocab,
+  tokenizer: BpeTokenizer,
   temperature: number,
+  allowEndOfTurn: boolean = true,
   seqLen: number = SEQ_LEN
 ): Promise<StepPrediction> {
-  const { indices, windowText } = encodeContextWindow(fullContext, vocab, seqLen);
+  const { ids, windowTokens, windowIds } = encodeContextWindow(fullContext, tokenizer, seqLen);
 
-  const inputTensor = tf.tensor2d([indices], [1, seqLen], 'int32');
+  const inputTensor = tf.tensor2d([ids], [1, seqLen], 'int32');
   const predictionTensor = model.predict(inputTensor) as tf.Tensor;
   const rawProbs = await predictionTensor.data();
 
   inputTensor.dispose();
   predictionTensor.dispose();
 
-  const vocabSize = vocab.chars.length;
+  const vocabSize = tokenizer.vocab.length;
   const temp = Math.max(0.05, temperature);
 
-  // Compute temperature-scaled softmax probabilities (skipping PAD index 0)
   const scaled = new Float64Array(vocabSize);
   let sum = 0;
 
   if (temp <= 0.08) {
-    let bestIdx = 1;
+    let bestIdx = 2;
     let bestVal = -1;
-    for (let i = 1; i < vocabSize; i++) {
+    for (let i = 2; i < vocabSize; i++) {
+      const tok = tokenizer.idToToken[i] ?? '';
+      if (isDisallowedReplyToken(tok, allowEndOfTurn)) continue;
       if (rawProbs[i] > bestVal) {
         bestVal = rawProbs[i];
         bestIdx = i;
       }
-    }
-    for (let i = 1; i < vocabSize; i++) {
       scaled[i] = rawProbs[i];
       sum += rawProbs[i];
     }
-    const chosenChar = vocab.idxToChar[bestIdx] ?? ' ';
-    const topCandidates = extractTopCandidates(scaled, sum, vocab, 5);
-    return { chosenChar, topCandidates, contextWindow: windowText };
+
+    const chosenToken = tokenizer.idToToken[bestIdx] ?? ' ';
+    const topCandidates = extractTopCandidates(scaled, sum, tokenizer, 5);
+    return {
+      chosenToken,
+      chosenId: bestIdx,
+      topCandidates,
+      contextTokens: windowTokens,
+      contextIds: windowIds,
+    };
   }
 
-  // Numerical stability with max logit subtraction
   let maxLogit = -Infinity;
   const logits = new Float64Array(vocabSize);
-  for (let i = 1; i < vocabSize; i++) {
+  for (let i = 2; i < vocabSize; i++) {
+    const tok = tokenizer.idToToken[i] ?? '';
+    if (isDisallowedReplyToken(tok, allowEndOfTurn)) {
+      logits[i] = -Infinity;
+      continue;
+    }
     const logit = Math.log(Math.max(rawProbs[i], 1e-9)) / temp;
     logits[i] = logit;
     if (logit > maxLogit) maxLogit = logit;
   }
 
-  for (let i = 1; i < vocabSize; i++) {
+  for (let i = 2; i < vocabSize; i++) {
+    if (logits[i] === -Infinity) {
+      scaled[i] = 0;
+      continue;
+    }
     const val = Math.exp(logits[i] - maxLogit);
     scaled[i] = val;
     sum += val;
   }
 
-  // Sample from scaled distribution
   let r = Math.random() * sum;
-  let chosenIdx = 1;
-  for (let i = 1; i < vocabSize; i++) {
+  let chosenIdx = 2;
+  for (let i = 2; i < vocabSize; i++) {
+    if (scaled[i] === 0) continue;
     r -= scaled[i];
     if (r <= 0) {
       chosenIdx = i;
@@ -246,26 +240,34 @@ export async function predictNextCharacter(
     }
   }
 
-  const chosenChar = vocab.idxToChar[chosenIdx] ?? ' ';
-  const topCandidates = extractTopCandidates(scaled, sum, vocab, 5);
+  const chosenToken = tokenizer.idToToken[chosenIdx] ?? ' ';
+  const topCandidates = extractTopCandidates(scaled, sum, tokenizer, 5);
 
-  return { chosenChar, topCandidates, contextWindow: windowText };
+  return {
+    chosenToken,
+    chosenId: chosenIdx,
+    topCandidates,
+    contextTokens: windowTokens,
+    contextIds: windowIds,
+  };
 }
 
 function extractTopCandidates(
   scaled: Float64Array,
   sum: number,
-  vocab: Vocab,
+  tokenizer: BpeTokenizer,
   limit: number
 ): TokenCandidate[] {
   const list: TokenCandidate[] = [];
   const safeSum = sum > 0 ? sum : 1;
 
-  for (let i = 1; i < vocab.chars.length; i++) {
-    const ch = vocab.idxToChar[i];
+  for (let i = 2; i < tokenizer.vocab.length; i++) {
+    if (scaled[i] <= 0) continue;
+    const tok = tokenizer.idToToken[i];
     list.push({
-      char: ch,
-      displayChar: formatDisplayChar(ch),
+      token: tok,
+      displayToken: formatTokenDisplay(tok),
+      id: i,
       probability: scaled[i] / safeSum,
     });
   }
@@ -277,4 +279,13 @@ function extractTopCandidates(
 export function buildInferencePrompt(question: string): string {
   const cleaned = question.trim() || 'Привет.';
   return `Пользователь: ${cleaned}\nНейросеть: `;
+}
+
+export function sanitizeGeneratedReply(reply: string): string {
+  // Strip any partial or full speaker cue if subwords ever formed one
+  return reply.replace(/(?:\r?\n)?\s*(?:Пользователь|Нейросеть)\s*:?[\s\S]*$/i, '').trimEnd();
+}
+
+export function hasSpeakerLeakPrefix(reply: string): boolean {
+  return /(?:^|\s|\n)(?:пользователь|нейросеть)\s*:?/i.test(reply);
 }

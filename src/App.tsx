@@ -12,16 +12,17 @@ import {
   SlidersHorizontal,
 } from 'lucide-react';
 import { DATASET_PRESETS } from './data/presets';
+import { trainBpeTokenizer, type BpeTokenizer } from './lib/bpeTokenizer';
 import {
   buildInferencePrompt,
-  buildVocab,
   createLanguageModel,
-  predictNextCharacter,
+  hasSpeakerLeakPrefix,
+  predictNextToken,
   prepareTrainingTensors,
+  sanitizeGeneratedReply,
   type ModelArchitecture,
   type TokenCandidate,
   type TrainingMetrics,
-  type Vocab,
 } from './lib/neuralTrainer';
 import { LossChart } from './components/LossChart';
 import { PromptFeedInspector } from './components/PromptFeedInspector';
@@ -41,14 +42,17 @@ export default function App() {
   const [arch, setArch] = useState<ModelArchitecture>('conv1d');
   const [targetEpochs, setTargetEpochs] = useState<number>(60);
   const [learningRate, setLearningRate] = useState<number>(0.008);
+  const [bpeMergesLimit, setBpeMergesLimit] = useState<number>(140);
   const [temperature, setTemperature] = useState<number>(0.35);
 
   const [isTraining, setIsTraining] = useState<boolean>(false);
   const [history, setHistory] = useState<TrainingMetrics[]>([]);
   const [paramCount, setParamCount] = useState<number>(0);
   const [vocabSize, setVocabSize] = useState<number>(0);
+  const [mergeCount, setMergeCount] = useState<number>(0);
   const [backendName, setBackendName] = useState<string>('webgl');
   const [trainError, setTrainError] = useState<string | null>(null);
+  const [activeTokenizer, setActiveTokenizer] = useState<BpeTokenizer | null>(null);
 
   const [question, setQuestion] = useState<string>('Привет.');
   const [generatedAnswer, setGeneratedAnswer] = useState<string>('');
@@ -56,30 +60,38 @@ export default function App() {
   const [topCandidates, setTopCandidates] = useState<TokenCandidate[]>([]);
   const [chatHistory, setChatHistory] = useState<ChatLogEntry[]>([]);
 
-  // TensorFlow model & vocab refs
+  // TensorFlow model & BPE tokenizer refs
   const modelRef = useRef<tf.Sequential | null>(null);
-  const vocabRef = useRef<Vocab | null>(null);
+  const tokenizerRef = useRef<BpeTokenizer | null>(null);
   const modelCorpusRef = useRef<string>('');
   const modelArchRef = useRef<ModelArchitecture>('conv1d');
+  const modelMergesRef = useRef<number>(140);
   const stopTrainingRef = useRef<boolean>(false);
   const stopGeneratingRef = useRef<boolean>(false);
 
-  // Initialize an untrained model on mount so user can test Epoch 0 gibberish immediately
-  const initFreshModel = (sourceCorpus: string, selectedArch: ModelArchitecture, lr: number) => {
+  const initFreshModel = (
+    sourceCorpus: string,
+    selectedArch: ModelArchitecture,
+    lr: number,
+    mergesLimit: number
+  ) => {
     if (modelRef.current) {
       modelRef.current.dispose();
       modelRef.current = null;
     }
 
-    const vocab = buildVocab(sourceCorpus);
-    const model = createLanguageModel(vocab.chars.length, selectedArch, lr);
+    const tokenizer = trainBpeTokenizer(sourceCorpus, mergesLimit);
+    const model = createLanguageModel(tokenizer.vocab.length, selectedArch, lr);
 
-    vocabRef.current = vocab;
+    tokenizerRef.current = tokenizer;
     modelRef.current = model;
     modelCorpusRef.current = sourceCorpus;
     modelArchRef.current = selectedArch;
+    modelMergesRef.current = mergesLimit;
 
-    setVocabSize(vocab.chars.length);
+    setActiveTokenizer(tokenizer);
+    setVocabSize(tokenizer.vocab.length);
+    setMergeCount(tokenizer.merges.length);
     setParamCount(model.countParams());
     setHistory([]);
     setGeneratedAnswer('');
@@ -92,7 +104,7 @@ export default function App() {
     tf.ready().then(() => {
       if (!mounted) return;
       setBackendName(tf.getBackend() || 'cpu');
-      initFreshModel(corpus, arch, learningRate);
+      initFreshModel(corpus, arch, learningRate, bpeMergesLimit);
     });
 
     return () => {
@@ -113,11 +125,12 @@ export default function App() {
   const ensureModelSynced = () => {
     if (
       !modelRef.current ||
-      !vocabRef.current ||
+      !tokenizerRef.current ||
       modelCorpusRef.current !== corpus ||
-      modelArchRef.current !== arch
+      modelArchRef.current !== arch ||
+      modelMergesRef.current !== bpeMergesLimit
     ) {
-      initFreshModel(corpus, arch, learningRate);
+      initFreshModel(corpus, arch, learningRate, bpeMergesLimit);
     }
   };
 
@@ -130,16 +143,15 @@ export default function App() {
     setTrainError(null);
 
     if (resetFirst) {
-      initFreshModel(cleanText, arch, learningRate);
+      initFreshModel(cleanText, arch, learningRate, bpeMergesLimit);
     } else {
       ensureModelSynced();
     }
 
     const model = modelRef.current;
-    const vocab = vocabRef.current;
-    if (!model || !vocab) return;
+    const tokenizer = tokenizerRef.current;
+    if (!model || !tokenizer) return;
 
-    // Update optimizer learning rate if continuing training
     model.compile({
       optimizer: tf.train.adam(learningRate),
       loss: 'categoricalCrossentropy',
@@ -149,13 +161,13 @@ export default function App() {
     setIsTraining(true);
     stopTrainingRef.current = false;
 
-    const { xs, ys } = prepareTrainingTensors(cleanText, vocab);
+    const { xs, ys } = prepareTrainingTensors(cleanText, tokenizer);
     const startEpoch = resetFirst ? 0 : currentEpoch;
 
     try {
       await model.fit(xs, ys, {
         epochs: epochsToRun,
-        batchSize: 64,
+        batchSize: 32,
         shuffle: true,
         callbacks: {
           onEpochEnd: async (epochIdx, logs) => {
@@ -200,7 +212,7 @@ export default function App() {
       stopTrainingRef.current = true;
     }
     stopGeneratingRef.current = true;
-    initFreshModel(corpus, arch, learningRate);
+    initFreshModel(corpus, arch, learningRate, bpeMergesLimit);
   };
 
   const handleSelectPreset = (presetId: string) => {
@@ -212,11 +224,12 @@ export default function App() {
     setActivePresetId(found.id);
     setCorpus(found.corpus);
     setQuestion(found.quickPrompts[0]);
-    initFreshModel(found.corpus, arch, learningRate);
+    initFreshModel(found.corpus, arch, learningRate, bpeMergesLimit);
   };
 
   const handleAppendTemplate = () => {
-    const template = '\nПользователь: Твоё любимое число?\nНейросеть: 42! Или 0.0001, если это ошибка на тесте.';
+    const template =
+      '\nПользователь: Твоё любимое число?\nНейросеть: 42! Или 0.0001, если это ошибка на тесте.';
     setCorpus((prev) => prev.trimEnd() + template);
   };
 
@@ -228,8 +241,8 @@ export default function App() {
 
     ensureModelSynced();
     const model = modelRef.current;
-    const vocab = vocabRef.current;
-    if (!model || !vocab) return;
+    const tokenizer = tokenizerRef.current;
+    if (!model || !tokenizer) return;
 
     const qText = (customQuestion ?? question).trim() || 'Привет.';
     if (customQuestion !== undefined) {
@@ -242,38 +255,49 @@ export default function App() {
 
     const promptBase = buildInferencePrompt(qText);
     let accumulated = '';
-    const maxChars = 140;
+    const maxTokens = 48;
 
     try {
-      for (let i = 0; i < maxChars; i++) {
+      for (let i = 0; i < maxTokens; i++) {
         if (stopGeneratingRef.current) break;
 
-        const step = await predictNextCharacter(
+        const step = await predictNextToken(
           model,
           promptBase + accumulated,
-          vocab,
-          temperature
+          tokenizer,
+          temperature,
+          i > 0
         );
 
         setTopCandidates(step.topCandidates);
 
-        if (step.chosenChar === '\n') {
+        if (step.chosenToken === '\n') {
           break;
         }
 
-        accumulated += step.chosenChar;
+        const candidateText = accumulated + step.chosenToken;
+        if (hasSpeakerLeakPrefix(candidateText)) {
+          accumulated = sanitizeGeneratedReply(candidateText);
+          setGeneratedAnswer(accumulated);
+          break;
+        }
+
+        accumulated = candidateText;
         setGeneratedAnswer(accumulated);
 
-        // Gentle pacing so user sees character-by-character prediction
-        await new Promise((resolve) => setTimeout(resolve, 18));
+        // Smooth visible token-by-token streaming
+        await new Promise((resolve) => setTimeout(resolve, 45));
       }
 
-      if (accumulated.trim().length > 0) {
+      const finalAnswer = sanitizeGeneratedReply(accumulated);
+      setGeneratedAnswer(finalAnswer);
+
+      if (finalAnswer.length > 0) {
         setChatHistory((prev) => [
           {
             id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
             question: qText,
-            answer: accumulated,
+            answer: finalAnswer,
             epoch: currentEpoch,
             temperature,
             arch,
@@ -286,24 +310,28 @@ export default function App() {
     }
   };
 
-  const handleStepOneChar = async () => {
+  const handleStepOneToken = async () => {
     if (isGenerating) return;
     ensureModelSynced();
     const model = modelRef.current;
-    const vocab = vocabRef.current;
-    if (!model || !vocab) return;
+    const tokenizer = tokenizerRef.current;
+    if (!model || !tokenizer) return;
 
     const promptBase = buildInferencePrompt(question);
-    const step = await predictNextCharacter(
+    const step = await predictNextToken(
       model,
       promptBase + generatedAnswer,
-      vocab,
-      temperature
+      tokenizer,
+      temperature,
+      generatedAnswer.length > 0
     );
 
     setTopCandidates(step.topCandidates);
-    if (step.chosenChar !== '\n') {
-      setGeneratedAnswer((prev) => prev + step.chosenChar);
+    if (step.chosenToken !== '\n') {
+      const nextText = generatedAnswer + step.chosenToken;
+      if (!hasSpeakerLeakPrefix(nextText)) {
+        setGeneratedAnswer(nextText);
+      }
     }
   };
 
@@ -320,7 +348,7 @@ export default function App() {
     currentEpoch === 0
       ? 'Веса случайные (будет каша)'
       : currentEpoch < 25
-      ? 'Ранняя стадия (учит буквы)'
+      ? 'Ранняя стадия (учит токены)'
       : 'Обучена (готова отвечать)';
 
   return (
@@ -346,7 +374,7 @@ export default function App() {
               href="#inference"
               className="hover:text-slate-900 transition-colors whitespace-nowrap shrink-0"
             >
-              Промпт-лента
+              BPE-токены
             </a>
             <a
               href="#history"
@@ -379,15 +407,15 @@ export default function App() {
         {/* Intro Strip */}
         <section className="max-w-3xl space-y-3">
           <h1 className="font-display text-2xl sm:text-3xl lg:text-[34px] font-bold tracking-tight text-slate-900 leading-tight [text-wrap:balance]">
-            Обучалка нейросети на TensorFlow, которая угадывает ответ по одной букве
+            Обучалка нейросети на TensorFlow с настоящей BPE-токенизацией
           </h1>
           <p className="text-base text-slate-600 leading-relaxed">
-            Загрузи диалоги формата <span className="font-mono text-sm text-slate-800">Пользователь / Нейросеть</span>, обучи модель прямо в браузере и посмотри, как она переходит от случайного набора символов к осмысленным ответам.
+            Токенизатор сам находит частые слова и подслова, обучает модель на диалогах <span className="font-mono text-sm text-slate-800">Пользователь / Нейросеть</span>, а при ответе угадывает продолжение по токенам и останавливается ровно в конце реплики.
           </p>
           <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 pt-1 tabular-nums">
             <span>TensorFlow.js ({backendName})</span>
             <span aria-hidden="true">·</span>
-            <span>Словарь: {vocabSize || '—'} симв.</span>
+            <span>BPE-словарь: {vocabSize || '—'} токенов ({mergeCount} слияний)</span>
             <span aria-hidden="true">·</span>
             <span>Параметры: {paramCount ? paramCount.toLocaleString('ru-RU') : '—'}</span>
             <span aria-hidden="true">·</span>
@@ -410,7 +438,7 @@ export default function App() {
                   01. Тренировочные диалоги
                 </h2>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Меняй реплики или допиши свои шутки перед обучением
+                  Из них автоматически строится словарь BPE-токенов
                 </p>
               </div>
               <button
@@ -467,10 +495,10 @@ export default function App() {
 
             {/* Hyperparameters */}
             <div className="pt-4 border-t border-slate-200 space-y-4">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900">
                   <SlidersHorizontal className="w-4 h-4 text-slate-500" aria-hidden="true" />
-                  Настройки нейросети
+                  Архитектура и BPE
                 </span>
                 <div className="flex items-center gap-1 p-0.5 bg-slate-100 rounded-lg">
                   <button
@@ -478,7 +506,7 @@ export default function App() {
                     disabled={isTraining}
                     onClick={() => {
                       setArch('conv1d');
-                      initFreshModel(corpus, 'conv1d', learningRate);
+                      initFreshModel(corpus, 'conv1d', learningRate, bpeMergesLimit);
                     }}
                     className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                       arch === 'conv1d'
@@ -493,7 +521,7 @@ export default function App() {
                     disabled={isTraining}
                     onClick={() => {
                       setArch('gru');
-                      initFreshModel(corpus, 'gru', learningRate);
+                      initFreshModel(corpus, 'gru', learningRate, bpeMergesLimit);
                     }}
                     className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                       arch === 'gru'
@@ -506,14 +534,14 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
                 <div>
                   <div className="flex items-center justify-between text-xs mb-1.5">
                     <label htmlFor="epochs-slider" className="font-medium text-slate-700">
-                      Эпох обучения
+                      Эпохи
                     </label>
                     <span className="font-mono text-slate-900 font-semibold tabular-nums">
-                      {targetEpochs} эп.
+                      {targetEpochs}
                     </span>
                   </div>
                   <input
@@ -547,6 +575,32 @@ export default function App() {
                     value={learningRate}
                     disabled={isTraining}
                     onChange={(e) => setLearningRate(Number(e.target.value))}
+                    className="w-full accent-sky-600 cursor-pointer"
+                  />
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between text-xs mb-1.5">
+                    <label htmlFor="bpe-slider" className="font-medium text-slate-700">
+                      Слияния BPE
+                    </label>
+                    <span className="font-mono text-slate-900 font-semibold tabular-nums">
+                      {bpeMergesLimit}
+                    </span>
+                  </div>
+                  <input
+                    id="bpe-slider"
+                    type="range"
+                    min={40}
+                    max={250}
+                    step={10}
+                    value={bpeMergesLimit}
+                    disabled={isTraining}
+                    onChange={(e) => {
+                      const next = Number(e.target.value);
+                      setBpeMergesLimit(next);
+                      initFreshModel(corpus, arch, learningRate, next);
+                    }}
                     className="w-full accent-sky-600 cursor-pointer"
                   />
                 </div>
@@ -625,10 +679,10 @@ export default function App() {
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <h2 className="font-display text-lg font-semibold text-slate-900">
-                    02. Проверка ответа (угадывание продолжения)
+                    02. Проверка ответа (по BPE-токенам)
                   </h2>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Вопрос заворачивается в шаблон «Пользователь: … / Нейросеть: » и дописывается по буквам
+                    Вопрос заворачивается в «Пользователь: … / Нейросеть: » и предсказывается по словам и подсловам
                   </p>
                 </div>
 
@@ -694,13 +748,13 @@ export default function App() {
                   </button>
                   <button
                     type="button"
-                    onClick={handleStepOneChar}
+                    onClick={handleStepOneToken}
                     disabled={isGenerating}
-                    title="Угадать ровно одну следующую букву"
+                    title="Угадать ровно один следующий BPE-токен"
                     className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
                   >
                     <StepForward className="w-3.5 h-3.5" aria-hidden="true" />
-                    +1 буква
+                    +1 токен
                   </button>
                 </div>
               </form>
@@ -727,7 +781,7 @@ export default function App() {
                 />
               </div>
 
-              {/* Raw Prompt Feed + Top-5 Softmax Inspector */}
+              {/* Raw Prompt Feed + BPE Tokens + Top-5 Softmax Inspector */}
               <PromptFeedInspector
                 question={question}
                 generatedAnswer={generatedAnswer}
@@ -735,6 +789,7 @@ export default function App() {
                 topCandidates={topCandidates}
                 epoch={currentEpoch}
                 temperature={temperature}
+                tokenizer={activeTokenizer}
               />
             </div>
 
@@ -798,17 +853,17 @@ export default function App() {
           <div className="flex items-center gap-2.5">
             <Brain className="w-5 h-5 text-sky-600" aria-hidden="true" />
             <h2 className="font-display text-lg font-semibold text-slate-900">
-              Как нейросеть понимает, что нужно ответить?
+              Как устроена BPE-токенизация и угадывание ответа?
             </h2>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
             <div className="space-y-1.5">
               <h3 className="text-sm font-semibold text-slate-900">
-                1. Единый поток диалога
+                1. Сборка BPE-словаря
               </h3>
               <p className="text-sm text-slate-600 leading-relaxed">
-                Модель не знает, что такое «вопрос» или «ответ». Она просто читает весь текст подряд и учит закономерность: после слов <span className="font-mono text-xs text-slate-800">Нейросеть: </span> обычно идёт осмысленная реплика.
+                Алгоритм Byte-Pair Encoding находит самые частые пары символов и склеивает их в целые слова и корни (<span className="font-mono text-xs text-slate-800">Привет</span>, <span className="font-mono text-xs text-slate-800">дела</span>). Редкие слова разбиваются на знакомые кусочки без потери смысла.
               </p>
             </div>
 
@@ -817,16 +872,16 @@ export default function App() {
                 2. Трюк с подстановкой промпта
               </h3>
               <p className="text-sm text-slate-600 leading-relaxed">
-                Когда ты вводишь <span className="font-mono text-xs text-slate-800">Привет.</span>, мы приклеиваем к нему заготовку <span className="font-mono text-xs text-slate-800">Пользователь: Привет.\nНейросеть: </span> — точно так же работают и большие языковые модели.
+                Когда ты вводишь вопрос, он превращается в последовательность ID токенов для строки <span className="font-mono text-xs text-slate-800">Пользователь: …\nНейросеть: </span> — модель учится продолжать именно реплику бота.
               </p>
             </div>
 
             <div className="space-y-1.5">
               <h3 className="text-sm font-semibold text-slate-900">
-                3. Авторегрессия и температура
+                3. Контроль границ реплики
               </h3>
               <p className="text-sm text-slate-600 leading-relaxed">
-                Модель предсказывает одну букву, приписывает её в конец строки и снова прогоняет окно через TensorFlow, пока не встретит символ переноса строки <span className="font-mono text-xs text-slate-800">↵</span>.
+                Символ переноса строки <span className="font-mono text-xs text-slate-800">↵</span> работает как стоп-сигнал, а токены с ролью «Пользователь» заблокированы при генерации, чтобы нейросеть не отвечала сама себе.
               </p>
             </div>
           </div>
