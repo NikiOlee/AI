@@ -2,5 +2,7 @@
   "name": "НейроУгадайка — обучалка нейросети на TensorFlow",
   "description": "Интерактивная песочница на TensorFlow.js: обучай посимвольную нейросеть на диалогах и наблюдай, как она угадывает продолжение промпта «Пользователь / Нейросеть».",
   "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }
