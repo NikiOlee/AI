@@ -41,9 +41,9 @@ interface ChatLogEntry {
 export default function App() {
   const [activePresetId, setActivePresetId] = useState<string>(DATASET_PRESETS[0].id);
   const [corpus, setCorpus] = useState<string>(DATASET_PRESETS[0].corpus);
-  const [arch, setArch] = useState<ModelArchitecture>('conv1d');
+  const [arch, setArch] = useState<ModelArchitecture>('mlp');
   const [targetEpochs, setTargetEpochs] = useState<number>(60);
-  const [learningRate, setLearningRate] = useState<number>(0.002);
+  const [learningRate, setLearningRate] = useState<number>(0.003);
   const [bpeMergesLimit, setBpeMergesLimit] = useState<number>(140);
   const [temperature, setTemperature] = useState<number>(0.35);
 
@@ -70,7 +70,7 @@ export default function App() {
   const modelRef = useRef<tf.Sequential | null>(null);
   const tokenizerRef = useRef<BpeTokenizer | null>(null);
   const modelCorpusRef = useRef<string>('');
-  const modelArchRef = useRef<ModelArchitecture>('conv1d');
+  const modelArchRef = useRef<ModelArchitecture>('mlp');
   const modelMergesRef = useRef<number>(140);
   const stopTrainingRef = useRef<boolean>(false);
   const stopGeneratingRef = useRef<boolean>(false);
@@ -175,15 +175,12 @@ export default function App() {
     const { xs, ys } = prepareTrainingTensors(cleanText, tokenizer);
     const startEpoch = resetFirst ? 0 : currentEpoch;
 
-    let bestLoss = Infinity;
-    let bestWeights: tf.Tensor[] = [];
-    let lastLoss = Infinity;
-
     try {
       await model.fit(xs, ys, {
         epochs: epochsToRun,
         batchSize: 64,
         shuffle: true,
+        yieldEvery: 'never',
         callbacks: {
           onEpochEnd: async (epochIdx, logs) => {
             const absEpoch = startEpoch + epochIdx + 1;
@@ -197,15 +194,9 @@ export default function App() {
 
             // Cosine LR decay keeps late-epoch updates smooth and prevents overshoot
             const progress = Math.min(1, (epochIdx + 1) / Math.max(1, epochsToRun));
-            const decayedLr = learningRate * (0.08 + 0.92 * 0.5 * (1 + Math.cos(Math.PI * progress)));
+            const decayedLr =
+              learningRate * (0.08 + 0.92 * 0.5 * (1 + Math.cos(Math.PI * progress)));
             (optimizer as unknown as { learningRate: number }).learningRate = decayedLr;
-
-            lastLoss = lossVal;
-            if (Number.isFinite(lossVal) && lossVal < bestLoss) {
-              bestLoss = lossVal;
-              bestWeights.forEach((t) => t.dispose());
-              bestWeights = model.getWeights().map((w) => w.clone());
-            }
 
             setHistory((prev) => [
               ...prev,
@@ -215,21 +206,16 @@ export default function App() {
             if (stopTrainingRef.current) {
               model.stopTraining = true;
             }
-            await tf.nextFrame();
+            // Yield via macrotask instead of requestAnimationFrame so VSync never throttles epochs
+            await new Promise((resolve) => setTimeout(resolve, 0));
           },
         },
       });
-
-      // Restore best checkpoint weights if late epochs ever ticked upward
-      if (bestWeights.length > 0 && (!Number.isFinite(lastLoss) || lastLoss > bestLoss * 1.15)) {
-        model.setWeights(bestWeights);
-      }
     } catch (err) {
       setTrainError(
         err instanceof Error ? `Ошибка TensorFlow: ${err.message}` : 'Сбой при обучении модели.'
       );
     } finally {
-      bestWeights.forEach((t) => t.dispose());
       xs.dispose();
       ys.dispose();
       setIsTraining(false);
@@ -595,16 +581,16 @@ export default function App() {
                     type="button"
                     disabled={isTraining}
                     onClick={() => {
-                      setArch('conv1d');
-                      initFreshModel(corpus, 'conv1d', learningRate, bpeMergesLimit);
+                      setArch('mlp');
+                      initFreshModel(corpus, 'mlp', learningRate, bpeMergesLimit);
                     }}
                     className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                      arch === 'conv1d'
+                      arch === 'mlp'
                         ? 'bg-white text-slate-900 shadow-sm'
                         : 'text-slate-600 hover:text-slate-900'
                     }`}
                   >
-                    Conv1D (Быстрая)
+                    MLP (Быстрая)
                   </button>
                   <button
                     type="button"
@@ -918,7 +904,7 @@ export default function App() {
                       <div className="flex items-center justify-between gap-2 text-xs text-slate-500 tabular-nums">
                         <span>
                           Эпоха {item.epoch} · Температура {item.temperature.toFixed(2)} ·{' '}
-                          {item.arch === 'conv1d' ? 'Conv1D' : 'GRU'}
+                          {item.arch === 'mlp' ? 'MLP' : 'GRU'}
                         </span>
                         {item.feedback === 'reward' && (
                           <span className="font-semibold text-emerald-700">Пряник</span>

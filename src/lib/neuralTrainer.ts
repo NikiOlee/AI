@@ -7,7 +7,7 @@ import {
   type BpeTokenizer,
 } from './bpeTokenizer';
 
-export type ModelArchitecture = 'conv1d' | 'gru';
+export type ModelArchitecture = 'mlp' | 'gru';
 
 export interface TrainingMetrics {
   epoch: number;
@@ -30,7 +30,7 @@ export interface StepPrediction {
   contextIds: number[];
 }
 
-export const SEQ_LEN = 24;
+export const SEQ_LEN = 18;
 
 export function encodeContextWindow(
   text: string,
@@ -167,36 +167,18 @@ export function createLanguageModel(
 ): tf.Sequential {
   const model = tf.sequential();
 
-  if (arch === 'conv1d') {
+  if (arch === 'mlp') {
     model.add(
       tf.layers.embedding({
         inputDim: vocabSize,
-        outputDim: 28,
+        outputDim: 16,
         inputLength: seqLen,
-      })
-    );
-    model.add(
-      tf.layers.conv1d({
-        filters: 48,
-        kernelSize: 3,
-        strides: 1,
-        padding: 'same',
-        activation: 'tanh',
-      })
-    );
-    model.add(
-      tf.layers.conv1d({
-        filters: 32,
-        kernelSize: 3,
-        strides: 1,
-        padding: 'valid',
-        activation: 'tanh',
       })
     );
     model.add(tf.layers.flatten());
     model.add(
       tf.layers.dense({
-        units: 112,
+        units: 96,
         activation: 'tanh',
       })
     );
@@ -205,13 +187,13 @@ export function createLanguageModel(
     model.add(
       tf.layers.embedding({
         inputDim: vocabSize,
-        outputDim: 28,
+        outputDim: 20,
         inputLength: seqLen,
       })
     );
     model.add(
       tf.layers.gru({
-        units: 96,
+        units: 64,
         returnSequences: false,
       })
     );

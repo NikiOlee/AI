@@ -19,12 +19,14 @@ export interface BpeTokenizer {
   mergeRanks: Map<string, number>;
 }
 
-const BASE_CHARS =
+const CORE_BASE_CHARS =
   'абвгдеёжзийклмнопрстуфхцчшщъыьэюя' +
   'АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ' +
-  'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ' +
   '0123456789' +
   ' .,!?;:-—«»"\'()/+*=%@#\n';
+
+const LATIN_CHARS = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
+const BASE_CHARS = CORE_BASE_CHARS + LATIN_CHARS;
 
 /**
  * Balanced Russian morphological seed corpus so BPE naturally learns real
@@ -219,8 +221,10 @@ export function trainBpeTokenizer(corpus: string, userMergesLimit: number = 140)
   const { allVocab, merges, mergeRanks } = runBpeMerges(combinedSeed, totalMerges);
 
   // Build compact active TensorFlow vocabulary:
-  // all base chars + only the BPE tokens that actually appear in the user's corpus
-  const modelVocabSet = new Set<string>([PAD_TOKEN, UNK_TOKEN, ...BASE_CHARS.split('')]);
+  // Russian/punctuation base chars + only the BPE tokens that actually appear in the user's corpus
+  const hasLatin = /[a-zA-Z]/.test(corpus);
+  const activeBase = hasLatin ? CORE_BASE_CHARS + LATIN_CHARS : CORE_BASE_CHARS;
+  const modelVocabSet = new Set<string>([PAD_TOKEN, UNK_TOKEN, ...activeBase.split('')]);
   for (const ch of corpus.replace(/\r\n/g, '\n')) {
     modelVocabSet.add(ch);
   }
