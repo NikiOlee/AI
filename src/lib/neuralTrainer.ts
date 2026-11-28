@@ -195,6 +195,7 @@ export function createLanguageModel(
       tf.layers.gru({
         units: 64,
         returnSequences: false,
+        recurrentInitializer: 'glorotUniform',
       })
     );
     model.add(tf.layers.dense({ units: vocabSize, activation: 'softmax' }));

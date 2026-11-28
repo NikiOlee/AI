@@ -86,7 +86,14 @@ export default function App() {
       modelRef.current = null;
     }
 
-    const tokenizer = trainBpeTokenizer(sourceCorpus, mergesLimit);
+    const canReuseTokenizer =
+      tokenizerRef.current !== null &&
+      modelCorpusRef.current === sourceCorpus &&
+      modelMergesRef.current === mergesLimit;
+
+    const tokenizer = canReuseTokenizer
+      ? tokenizerRef.current!
+      : trainBpeTokenizer(sourceCorpus, mergesLimit);
     const model = createLanguageModel(tokenizer.modelVocab.length, selectedArch, lr);
 
     tokenizerRef.current = tokenizer;
@@ -584,7 +591,7 @@ export default function App() {
                       setArch('mlp');
                       initFreshModel(corpus, 'mlp', learningRate, bpeMergesLimit);
                     }}
-                    className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                       arch === 'mlp'
                         ? 'bg-white text-slate-900 shadow-sm'
                         : 'text-slate-600 hover:text-slate-900'
@@ -599,7 +606,7 @@ export default function App() {
                       setArch('gru');
                       initFreshModel(corpus, 'gru', learningRate, bpeMergesLimit);
                     }}
-                    className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                       arch === 'gru'
                         ? 'bg-white text-slate-900 shadow-sm'
                         : 'text-slate-600 hover:text-slate-900'
@@ -609,6 +616,12 @@ export default function App() {
                   </button>
                 </div>
               </div>
+
+              <p className="text-xs text-slate-500 leading-relaxed">
+                {arch === 'mlp'
+                  ? 'MLP (Многослойный перцептрон): смотрит на все 18 токенов окна сразу и учится максимально быстро.'
+                  : 'GRU (Рекуррентная сеть с памятью): читает токены по очереди и запоминает порядок слов, но учится медленнее.'}
+              </p>
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
                 <div>
